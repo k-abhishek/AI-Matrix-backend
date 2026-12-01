@@ -10,6 +10,7 @@ import mcpRoutes from './mcpRoutes';
 import oauthRoutes from './oauthRoutes';
 import agentRoutes from './agentRoutes';
 import agentBindingRoutes from './agentBindingRoutes';
+import approvalRoutes from './approvalRoutes';
 import knowledgeRoutes from './knowledgeRoutes';
 import skillRoutes from './skillRoutes';
 import brandRoutes from './brandRoutes';
@@ -76,6 +77,7 @@ const apiRoutes: FastifyPluginAsync = async (fastify) => {
   await fastify.register(oauthRoutes);
   await fastify.register(agentRoutes, { prefix: '/agents' });
   await fastify.register(agentBindingRoutes, { prefix: '/agents' });
+  await fastify.register(approvalRoutes, { prefix: '/approvals' });
   await fastify.register(knowledgeRoutes, { prefix: '/knowledge-bases' });
   await fastify.register(skillRoutes, { prefix: '/skills' });
   await fastify.register(brandRoutes, { prefix: '/brands' });

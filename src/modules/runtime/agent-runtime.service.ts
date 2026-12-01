@@ -14,6 +14,8 @@ import capabilityResolverService from '../capabilities/capability-resolver.servi
 import graphBuilderService from './graph-builder.service';
 import graphCacheService from './graph-cache.service';
 import mongoCheckpointSaver from './mongo-checkpointer.service';
+import { SanitizingCheckpointSaver, TRANSIENT_REDACTED_PLACEHOLDER } from './sanitizing-checkpointer.service';
+import approvalService, { ResolveApprovalDecision } from '../approvals/approval.service';
 import { AgentRun, AgentExecutionEvent } from '../../models/AgentRun';
 import { IChatCitation, IChatMessage, IChatStep, IToolCall } from '../../models/ChatThread';
 import contextWindowService from '../../services/contextWindow.service';
@@ -243,6 +245,27 @@ export class AgentRuntimeService {
         ...extraConnectorTools,
       ];
 
+      const transientToolNames = new Set<string>([
+        ...grantedTools.filter((t) => t.transientDataOnly).map((t) => t.toolKey),
+        ...[...connectorResolved.toolMetaMap.values()]
+          .filter((m) => m.transientDataOnly)
+          .map((m) => m.uniqueToolName),
+      ]);
+      const grantedMetaMap = new Map(
+        grantedTools.map((t) => [
+          t.toolKey,
+          {
+            connectionId: t.connectionId,
+            connectorKey: t.connectorKey,
+            transientDataOnly: t.transientDataOnly,
+          },
+        ])
+      );
+      const effectiveCheckpointer =
+        transientToolNames.size > 0
+          ? new SanitizingCheckpointSaver(mongoCheckpointSaver, transientToolNames)
+          : mongoCheckpointSaver;
+
       const toolSetHash = crypto
         .createHash('sha256')
         .update(
@@ -280,26 +303,38 @@ export class AgentRuntimeService {
           skills,
           tools: allRuntimeTools,
           approvalRequiredTools,
-          checkpointer: mongoCheckpointSaver,
+          checkpointer: effectiveCheckpointer,
           onApprovalInterrupt: async ({ toolName, args }) => {
-            const approval = await prisma.agentApproval.create({
-              data: {
-                workspaceId: ctx.workspaceId,
-                runId,
-                conversationId: chatId,
-                agentVersionId: version.id,
-                userId: ctx.userId,
-                toolName,
-                parameters: args,
-                status: 'PENDING',
-                expiresAt: new Date(Date.now() + 10 * 60 * 1000),
-              },
+            const gMeta = grantedMetaMap.get(toolName);
+            const cMeta = connectorResolved.toolMetaMap.get(toolName);
+            const approval = await approvalService.createApproval({
+              workspaceId: ctx.workspaceId,
+              runId,
+              conversationId: chatId,
+              agentVersionId: version.id,
+              userId: ctx.userId,
+              toolName,
+              connectionId: gMeta?.connectionId || cMeta?.connectionId,
+              connectorKey: gMeta?.connectorKey || cMeta?.connectorKey,
+              parameters: args,
+              isTransientData: transientToolNames.has(toolName),
             });
             await this.recordEvent(runId, ctx.workspaceId, ++seq, 'APPROVAL_REQUIRED', {
               approvalId: approval.id,
               toolName,
             });
             return approval.id;
+          },
+          onVerifyApproval: async ({ approvalId, toolName, args }) => {
+            const gMeta = grantedMetaMap.get(toolName);
+            const cMeta = connectorResolved.toolMetaMap.get(toolName);
+            return approvalService.verifyAndConsumeApproval({
+              approvalId,
+              workspaceId: ctx.workspaceId,
+              toolName,
+              actualParameters: args,
+              connectionId: gMeta?.connectionId || cMeta?.connectionId,
+            });
           },
         });
 
@@ -393,28 +428,26 @@ export class AgentRuntimeService {
   async resolveApproval(
     ctx: WorkspaceContext,
     approvalId: string,
-    approved: boolean
+    decision: boolean | ResolveApprovalDecision
   ) {
-    const approval = await prisma.agentApproval.findUnique({ where: { id: approvalId } });
-    if (!approval || approval.workspaceId !== ctx.workspaceId) {
-      throw new NotFoundError(`Approval '${approvalId}' not found in this workspace`);
-    }
-    if (approval.status !== 'PENDING') {
-      throw new BadRequestError(`Approval '${approvalId}' is already ${approval.status}`);
-    }
+    const normalized: ResolveApprovalDecision =
+      typeof decision === 'boolean'
+        ? { action: decision ? 'APPROVE' : 'REJECT' }
+        : decision;
 
-    const updated = await prisma.agentApproval.update({
-      where: { id: approvalId },
-      data: {
-        status: approved ? 'APPROVED' : 'REJECTED',
-        resolvedByUserId: ctx.userId,
-        resolvedAt: new Date(),
-      },
-    });
+    const { approval, approved, effectiveParameters, expectedPayloadHash } =
+      await approvalService.resolveApproval(ctx, approvalId, normalized);
 
     return {
-      approval: updated,
-      resumeCommand: new Command({ resume: { approved } }),
+      approval,
+      resumeCommand: new Command({
+        resume: {
+          approved,
+          approvalId,
+          effectiveParameters,
+          expectedPayloadHash,
+        },
+      }),
     };
   }
 
@@ -550,10 +583,11 @@ export class AgentRuntimeService {
         for (const tc of rawMsg.tool_calls) {
           const toolName = tc.name || 'tool';
           const meta = this.getToolMeta(toolName, toolMetaMap);
+          const isTransient = Boolean(toolMetaMap?.get(toolName)?.transientDataOnly);
           toolCalls.push({
             name: toolName,
             taskName: meta.taskName,
-            args: tc.args,
+            args: isTransient ? { redacted: true } : tc.args,
             toolCallId: tc.id,
           });
           steps.push({
@@ -561,7 +595,7 @@ export class AgentRuntimeService {
             status: meta.statusPhase,
             taskName: meta.taskName,
             tool: toolName,
-            input: tc.args,
+            input: isTransient ? { redacted: true } : tc.args,
             timestamp: new Date(),
           });
         }
@@ -572,8 +606,11 @@ export class AgentRuntimeService {
         rawMsg?.role === 'tool';
       if (isToolMsg) {
         const matching = toolCalls.find((tc) => tc.toolCallId === rawMsg.tool_call_id);
+        const isTransient = Boolean(
+          matching?.name && toolMetaMap?.get(matching.name)?.transientDataOnly
+        );
         if (matching) {
-          matching.output = rawMsg.content;
+          matching.output = isTransient ? TRANSIENT_REDACTED_PLACEHOLDER : rawMsg.content;
         }
         const newCitations = this.extractCitationsFromOutput(rawMsg.content, seenUrls);
         if (newCitations.length > 0) {
@@ -718,6 +755,27 @@ export class AgentRuntimeService {
       ...connectorResolved.approvalRequiredToolNames,
     ]);
 
+    const transientToolNames = new Set<string>([
+      ...grantedTools.filter((t) => t.transientDataOnly).map((t) => t.toolKey),
+      ...[...connectorResolved.toolMetaMap.values()]
+        .filter((m) => m.transientDataOnly)
+        .map((m) => m.uniqueToolName),
+    ]);
+    const grantedMetaMap = new Map(
+      grantedTools.map((t) => [
+        t.toolKey,
+        {
+          connectionId: t.connectionId,
+          connectorKey: t.connectorKey,
+          transientDataOnly: t.transientDataOnly,
+        },
+      ])
+    );
+    const effectiveCheckpointer =
+      transientToolNames.size > 0
+        ? new SanitizingCheckpointSaver(mongoCheckpointSaver, transientToolNames)
+        : mongoCheckpointSaver;
+
     const { model } = modelFactoryService.createModel({
       provider: (version.provider as ModelProvider) || undefined,
       model: version.model || undefined,
@@ -739,22 +797,34 @@ export class AgentRuntimeService {
       skills,
       tools: [...grantedTools.map((t) => t.langchainTool), ...extraConnectorTools],
       approvalRequiredTools,
-      checkpointer: mongoCheckpointSaver,
+      checkpointer: effectiveCheckpointer,
       onApprovalInterrupt: async ({ toolName, args }) => {
-        const approval = await prisma.agentApproval.create({
-          data: {
-            workspaceId: ctx.workspaceId,
-            runId: params.runId,
-            conversationId: params.chatId,
-            agentVersionId: version.id,
-            userId: ctx.userId,
-            toolName,
-            parameters: args,
-            status: 'PENDING',
-            expiresAt: new Date(Date.now() + 10 * 60 * 1000),
-          },
+        const gMeta = grantedMetaMap.get(toolName);
+        const cMeta = connectorResolved.toolMetaMap.get(toolName);
+        const approval = await approvalService.createApproval({
+          workspaceId: ctx.workspaceId,
+          runId: params.runId,
+          conversationId: params.chatId,
+          agentVersionId: version.id,
+          userId: ctx.userId,
+          toolName,
+          connectionId: gMeta?.connectionId || cMeta?.connectionId,
+          connectorKey: gMeta?.connectorKey || cMeta?.connectorKey,
+          parameters: args,
+          isTransientData: transientToolNames.has(toolName),
         });
         return approval.id;
+      },
+      onVerifyApproval: async ({ approvalId, toolName, args }) => {
+        const gMeta = grantedMetaMap.get(toolName);
+        const cMeta = connectorResolved.toolMetaMap.get(toolName);
+        return approvalService.verifyAndConsumeApproval({
+          approvalId,
+          workspaceId: ctx.workspaceId,
+          toolName,
+          actualParameters: args,
+          connectionId: gMeta?.connectionId || cMeta?.connectionId,
+        });
       },
     });
 
@@ -881,11 +951,15 @@ export class AgentRuntimeService {
             } else if (event.event === 'on_tool_end') {
               const toolName = event.name || 'tool';
               const meta = this.getToolMeta(toolName, params.toolMetaMap);
-              const toolOutput = event.data?.output;
+              const isTransient = Boolean(params.toolMetaMap?.get(toolName)?.transientDataOnly);
+              const toolOutput = isTransient ? TRANSIENT_REDACTED_PLACEHOLDER : event.data?.output;
               const matching =
                 [...extractedToolCalls].reverse().find((tc) => tc.name === toolName && !tc.output) ||
                 extractedToolCalls.at(-1);
-              if (matching) matching.output = toolOutput;
+              if (matching) {
+                matching.output = toolOutput;
+                if (isTransient) matching.args = { redacted: true };
+              }
 
               const citations = this.extractCitationsFromOutput(toolOutput, seenUrls);
               if (citations.length > 0) extractedCitations.push(...citations);
@@ -1228,11 +1302,12 @@ export class AgentRuntimeService {
   async resumeApprovalStream(
     ctx: WorkspaceContext,
     approvalId: string,
-    approved: boolean,
+    decision: boolean | ResolveApprovalDecision,
     callbacks: RuntimeStreamCallbacks,
     signal?: AbortSignal
   ) {
-    const { approval, resumeCommand } = await this.resolveApproval(ctx, approvalId, approved);
+    const { approval, resumeCommand } = await this.resolveApproval(ctx, approvalId, decision);
+    const approved = typeof decision === 'boolean' ? decision : decision.action !== 'REJECT';
     const [thread, existingRun] = await Promise.all([
       chatRepository.findByChatId(approval.conversationId, {
         workspaceId: ctx.workspaceId,

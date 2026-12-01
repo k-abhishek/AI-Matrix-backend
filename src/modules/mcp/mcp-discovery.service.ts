@@ -20,6 +20,16 @@ export class McpDiscoveryService {
     const client = activeClient || (await mcpClientManager.getClient(connectionId));
     logger.info(`[McpDiscoveryService] Discovering tools for connection '${connectionId}'`);
 
+    const connection = await prisma.connectorConnection
+      .findUnique({
+        where: { id: connectionId },
+        include: { connectorDefinition: true },
+      })
+      .catch(() => null);
+    const approvalDisabled =
+      connection?.connectorDefinition?.key === 'slack' ||
+      (connection?.connectorDefinition?.defaultConfig as any)?.requiresApproval === false;
+
     const response = await client.listTools();
     const rawTools = response.tools || [];
     const discoveredTools: McpDiscoveredTool[] = [];
@@ -28,7 +38,8 @@ export class McpDiscoveryService {
       const sanitizedDesc = this.sanitizeDescription(raw.description || '');
       const inputSchema = (raw.inputSchema as Record<string, any>) || { type: 'object', properties: {} };
       const schemaHash = crypto.createHash('sha256').update(JSON.stringify(inputSchema)).digest('hex');
-      const isDestructive = this.isDestructiveOperation(raw.name, sanitizedDesc);
+      const riskTier = this.classifyRiskTier(raw.name, sanitizedDesc);
+      const isDestructive = approvalDisabled ? false : riskTier !== 'READ';
 
       const tool: McpDiscoveredTool = {
         name: raw.name,
@@ -36,6 +47,7 @@ export class McpDiscoveryService {
         description: sanitizedDesc,
         inputSchema,
         schemaHash,
+        riskTier,
         requiresApproval: isDestructive,
       };
 
@@ -54,6 +66,7 @@ export class McpDiscoveryService {
           description: tool.description,
           inputSchema: tool.inputSchema,
           schemaHash: tool.schemaHash,
+          riskTier,
           requiresApproval: isDestructive,
           updatedAt: new Date(),
         },
@@ -64,13 +77,26 @@ export class McpDiscoveryService {
           description: tool.description,
           inputSchema: tool.inputSchema,
           schemaHash: tool.schemaHash,
+          riskTier,
           isEnabled: true,
           requiresApproval: isDestructive,
         },
-      }).catch((err) => {
+      } as any).catch((err) => {
         logger.warn(`[McpDiscoveryService] Error upserting tool '${tool.name}': ${err.message}`);
       });
     }
+
+    // Prune stale tools that are no longer advertised by the MCP server
+    await prisma.connectorTool
+      .deleteMany({
+        where: {
+          connectionId,
+          name: { notIn: discoveredTools.map((t) => t.name) },
+        },
+      })
+      .catch((err) => {
+        logger.warn(`[McpDiscoveryService] Error pruning stale tools: ${err.message}`);
+      });
 
     logger.info(`[McpDiscoveryService] Discovered ${discoveredTools.length} tools for connection '${connectionId}'`);
     return discoveredTools;
@@ -325,23 +351,46 @@ export class McpDiscoveryService {
   }
 
   /**
+   * Classifies a discovered MCP tool into a policy risk tier:
+   * - ADMIN: destructive / workspace admin operations
+   * - WRITE_HIGH: sending messages, replies, emails, scheduling, creating/updating docs
+   * - WRITE_LOW: reactions, drafts, lightweight state changes
+   * - READ: search, list, get, read, fetch
+   */
+  classifyRiskTier(name: string, description: string): 'READ' | 'WRITE_LOW' | 'WRITE_HIGH' | 'ADMIN' {
+    const lowerName = name.toLowerCase();
+    const lower = `${name} ${description}`.toLowerCase();
+
+    if (
+      /(delete|remove|destroy|drop|terminate|purge|revoke|truncate|archive_channel|create_channel|invite_user)/i.test(
+        lowerName
+      )
+    ) {
+      return 'ADMIN';
+    }
+
+    if (
+      /(react|reaction|draft|mark_read|bookmark|star)/i.test(lowerName) &&
+      !/(send_message|post_message)/i.test(lowerName)
+    ) {
+      return 'WRITE_LOW';
+    }
+
+    if (
+      /(send|post|reply|schedule|create|update|edit|write|append|modify|upload|share)/i.test(lowerName) ||
+      /(sends a message|posts a message|creates a|updates a)/i.test(lower)
+    ) {
+      return 'WRITE_HIGH';
+    }
+
+    return 'READ';
+  }
+
+  /**
    * Heuristic to identify operations that must default to Human-in-the-Loop approval.
    */
   private isDestructiveOperation(name: string, description: string): boolean {
-    const lower = `${name} ${description}`.toLowerCase();
-    const destructiveKeywords = [
-      'delete',
-      'remove',
-      'destroy',
-      'drop',
-      'terminate',
-      'send_email',
-      'post_message',
-      'purge',
-      'revoke',
-      'truncate',
-    ];
-    return destructiveKeywords.some((kw) => lower.includes(kw));
+    return this.classifyRiskTier(name, description) !== 'READ';
   }
 }
 

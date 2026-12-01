@@ -47,6 +47,16 @@ export class ConnectionController {
     });
   }
 
+  async refresh(req: FastifyRequest, reply: FastifyReply) {
+    const { id } = req.params as { id: string };
+    const workspaceId = this.getWorkspaceId(req);
+    const result = await connectionService.refreshConnection(id, workspaceId);
+    return reply.status(200).send({
+      success: true,
+      data: result,
+    });
+  }
+
   async connect(req: FastifyRequest, reply: FastifyReply) {
     try {
       const { workspaceId, userId } = getWorkspaceContext(req);

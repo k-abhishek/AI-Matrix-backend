@@ -31,6 +31,10 @@ export const RuntimeAgentState = Annotation.Root({
     reducer: (_a, b) => b,
     default: () => [],
   }),
+  approvedToolArgs: Annotation<Record<string, Record<string, any>>>({
+    reducer: (_a, b) => b,
+    default: () => ({}),
+  }),
 });
 
 export interface SkillMetadataEntry {
@@ -55,6 +59,11 @@ export interface BuildGraphConfig {
     args: Record<string, any>;
     toolCallId?: string;
   }) => Promise<string | undefined>;
+  onVerifyApproval?: (payload: {
+    approvalId: string;
+    toolName: string;
+    args: Record<string, any>;
+  }) => Promise<Record<string, any>>;
 }
 
 export class GraphBuilderService {
@@ -166,6 +175,7 @@ export class GraphBuilderService {
       .addNode('tool_gate', async (state) => {
         const lastMsg = state.messages.at(-1) as AIMessage;
         const toolCalls = lastMsg?.tool_calls ?? [];
+        const verifiedArgsMap: Record<string, Record<string, any>> = {};
 
         for (const tc of toolCalls) {
           if (!allowedToolNames.has(tc.name)) {
@@ -194,7 +204,11 @@ export class GraphBuilderService {
               approvalId,
               toolName: tc.name,
               args: tc.args || {},
-            }) as { approved?: boolean } | undefined;
+            }) as {
+              approved?: boolean;
+              approvalId?: string;
+              effectiveParameters?: Record<string, any>;
+            } | undefined;
 
             if (!decision?.approved) {
               return new Command({
@@ -210,10 +224,27 @@ export class GraphBuilderService {
                 },
               });
             }
+
+            const resolvedApprovalId = decision.approvalId || approvalId;
+            if (resolvedApprovalId && config.onVerifyApproval) {
+              const verifiedParams = await config.onVerifyApproval({
+                approvalId: resolvedApprovalId,
+                toolName: tc.name,
+                args: decision.effectiveParameters || tc.args || {},
+              });
+              if (tc.id) {
+                verifiedArgsMap[tc.id] = verifiedParams;
+              }
+            } else if (decision.effectiveParameters && tc.id) {
+              verifiedArgsMap[tc.id] = decision.effectiveParameters;
+            }
           }
         }
 
-        return new Command({ goto: 'tool_executor' });
+        return new Command({
+          goto: 'tool_executor',
+          update: { approvedToolArgs: verifiedArgsMap },
+        });
       })
       .addNode('tool_executor', async (state) => {
         const lastMsg = state.messages.at(-1) as AIMessage;
@@ -234,7 +265,9 @@ export class GraphBuilderService {
             continue;
           }
           try {
-            const output = await targetTool.invoke(tc.args || {});
+            const effectiveArgs =
+              (tc.id && state.approvedToolArgs?.[tc.id]) || tc.args || {};
+            const output = await targetTool.invoke(effectiveArgs);
             let content = typeof output === 'string' ? output : JSON.stringify(output);
 
             try {

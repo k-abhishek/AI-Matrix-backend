@@ -197,20 +197,21 @@ enum ToolExecutionStatus {
 // ==========================================
 
 model ConnectorDefinition {
-  id            String               @id @default(uuid())
-  key           String               @unique // e.g. "gmail", "slack", "github", "mcp-server", "custom-rest"
-  name          String
-  description   String
-  type          ConnectorType
-  supportedAuth ConnectionAuthType[]
-  iconUrl       String?
-  docUrl        String?
-  isSystem      Boolean              @default(true)
-  defaultConfig Json?
-  createdAt     DateTime             @default(now())
-  updatedAt     DateTime             @updatedAt
+  id                String               @id @default(uuid())
+  key               String               @unique // e.g. "gmail", "slack", "github", "mcp-server", "custom-rest"
+  name              String
+  description       String
+  type              ConnectorType
+  supportedAuth     ConnectionAuthType[]
+  iconUrl           String?
+  docUrl            String?
+  isSystem          Boolean              @default(true)
+  transientDataOnly Boolean              @default(false)
+  defaultConfig     Json?
+  createdAt         DateTime             @default(now())
+  updatedAt         DateTime             @updatedAt
 
-  connections   ConnectorConnection[]
+  connections       ConnectorConnection[]
 
   @@map("connector_definitions")
 }
@@ -281,6 +282,7 @@ model ConnectorTool {
   inputSchema      Json
   outputSchema     Json?
   schemaHash       String?
+  riskTier         String              @default("READ")
   isEnabled        Boolean             @default(true)
   requiresApproval Boolean             @default(false)
   rateLimitPerMin  Int?
@@ -496,28 +498,35 @@ model AgentVersion {
 }
 
 model AgentApproval {
-  id               String              @id @default(uuid())
-  workspaceId      String
-  runId            String
-  conversationId   String
-  agentVersionId   String
-  userId           String
-  toolName         String
-  connectionId     String?
-  interruptId      String?
-  parameters       Json?
-  status           AgentApprovalStatus @default(PENDING)
-  resolvedByUserId String?
-  resolvedAt       DateTime?
-  expiresAt        DateTime
-  createdAt        DateTime            @default(now())
-  updatedAt        DateTime            @updatedAt
+  id                  String              @id @default(uuid())
+  workspaceId         String
+  runId               String
+  conversationId      String
+  agentVersionId      String
+  userId              String
+  toolName            String
+  connectionId        String?
+  connectorKey        String?
+  interruptId         String?
+  parameters          Json?
+  encryptedParameters String?
+  parametersIv        String?
+  parametersAuthTag   String?
+  payloadHash         String?
+  actionSummary       String?
+  status              AgentApprovalStatus @default(PENDING)
+  resolvedByUserId    String?
+  resolvedAt          DateTime?
+  expiresAt           DateTime
+  createdAt           DateTime            @default(now())
+  updatedAt           DateTime            @updatedAt
 
-  agentVersion     AgentVersion        @relation(fields: [agentVersionId], references: [id], onDelete: Cascade)
+  agentVersion        AgentVersion        @relation(fields: [agentVersionId], references: [id], onDelete: Cascade)
 
   @@index([workspaceId, status])
   @@index([runId])
   @@index([conversationId])
+  @@index([expiresAt])
   @@map("agent_approvals")
 }
 

@@ -17,6 +17,7 @@ export class ConnectorService {
       supportedAuth: any[];
       docUrl?: string | null;
       isSystem?: boolean;
+      transientDataOnly?: boolean;
       defaultConfig?: any;
       createdAt?: Date;
       updatedAt?: Date;
@@ -42,6 +43,7 @@ export class ConnectorService {
       docUrl: def.docUrl || s?.docUrl || null,
       isAvailable: s?.isAvailable ?? true,
       isSystem: def.isSystem ?? true,
+      transientDataOnly: def.transientDataOnly ?? Boolean(s?.transientDataOnly),
       defaultConfig: def.defaultConfig || null,
       createdAt: def.createdAt,
       updatedAt: def.updatedAt,

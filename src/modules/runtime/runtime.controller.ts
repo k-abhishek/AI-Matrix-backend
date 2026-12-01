@@ -14,7 +14,9 @@ const executeSchema = z.object({
 });
 
 const approvalResolveSchema = z.object({
-  approved: z.boolean(),
+  approved: z.boolean().optional(),
+  action: z.enum(['APPROVE', 'EDIT_APPROVE', 'REJECT']).optional(),
+  editedParameters: z.record(z.string(), z.any()).optional(),
 });
 
 export class RuntimeController {
@@ -69,7 +71,11 @@ export class RuntimeController {
   ) {
     const body = approvalResolveSchema.parse(req.body);
     const ctx = getWorkspaceContext(req);
-    const result = await agentRuntimeService.resolveApproval(ctx, req.params.approvalId, body.approved);
+    const action = body.action || (body.approved ? 'APPROVE' : 'REJECT');
+    const result = await agentRuntimeService.resolveApproval(ctx, req.params.approvalId, {
+      action,
+      editedParameters: body.editedParameters,
+    });
     return reply.status(200).send({ success: true, data: result.approval });
   }
 

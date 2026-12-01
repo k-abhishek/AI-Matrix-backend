@@ -189,7 +189,7 @@ export class ExecutionEngineService {
             durationMs: res.durationMs,
           };
         } catch (mcpErr: any) {
-          if (nativeAdapterRegistry.hasAdapter(defKey)) {
+          if (defType !== 'MCP' && nativeAdapterRegistry.hasAdapter(defKey)) {
             logger.warn(`[ExecutionEngine] MCP failed for '${toolName}', attempting native fallback...`);
             const adapter = nativeAdapterRegistry.getAdapter(defKey)!;
             const res = await adapter.executeTool(toolName, parameters, {
@@ -221,7 +221,22 @@ export class ExecutionEngineService {
     }
 
     // 5. Asynchronous Audit Logging in MongoDB (fire-and-forget to avoid blocking)
-    const sanitizedParams = this.maskSensitiveData(parameters);
+    const isTransientData = Boolean(
+      (connection.connectorDefinition as any)?.transientDataOnly ||
+        (connection.connectorDefinition?.defaultConfig as any)?.transientDataOnly ||
+        defKey === 'slack'
+    );
+    const sanitizedParams = isTransientData
+      ? { redacted: true, transientDataOnly: true }
+      : this.maskSensitiveData(parameters);
+    const resultSummary = isTransientData
+      ? undefined
+      : executionResult.success
+        ? typeof executionResult.data === 'string'
+          ? executionResult.data.slice(0, 300)
+          : JSON.stringify(executionResult.data).slice(0, 300)
+        : undefined;
+
     this.recordAuditLog({
       connectionId,
       workspaceId,
@@ -232,12 +247,8 @@ export class ExecutionEngineService {
       success: executionResult.success,
       durationMs: executionResult.durationMs,
       parameters: sanitizedParams,
-      resultSummary: executionResult.success
-        ? typeof executionResult.data === 'string'
-          ? executionResult.data.slice(0, 300)
-          : JSON.stringify(executionResult.data).slice(0, 300)
-        : undefined,
-      error: executionResult.error,
+      resultSummary,
+      error: isTransientData && executionResult.error ? 'External connector execution failed' : executionResult.error,
     }).catch((logErr) => {
       logger.warn(`[ExecutionEngine] Failed to write execution log to MongoDB: ${logErr.message}`);
     });

@@ -23,7 +23,9 @@ interface StreamChatBody {
 interface ApproveToolBody {
   approvalId?: string;
   approvalToken?: string;
-  approved: boolean;
+  approved?: boolean;
+  action?: 'APPROVE' | 'EDIT_APPROVE' | 'REJECT';
+  editedParameters?: Record<string, any>;
 }
 
 interface ChatIdParams {
@@ -356,13 +358,14 @@ const chatRoutes: FastifyPluginAsync = async (fastify) => {
       },
     },
     async (req, reply) => {
-      const { approvalId, approvalToken, approved } = req.body || {};
+      const { approvalId, approvalToken, approved, action, editedParameters } = req.body || {};
       const resolvedId = approvalId || approvalToken;
+      const resolvedAction = action || (typeof approved === "boolean" ? (approved ? "APPROVE" : "REJECT") : undefined);
 
-      if (!resolvedId || typeof approved !== "boolean") {
+      if (!resolvedId || !resolvedAction) {
         return reply
           .status(400)
-          .send({ error: "approvalId (or approvalToken) and boolean approved are required" });
+          .send({ error: "approvalId (or approvalToken) and action or boolean approved are required" });
       }
 
       const ctx = getWorkspaceContext(req);
@@ -372,7 +375,7 @@ const chatRoutes: FastifyPluginAsync = async (fastify) => {
         await agentRuntimeService.resumeApprovalStream(
           ctx,
           resolvedId,
-          approved,
+          { action: resolvedAction, editedParameters },
           callbacks,
           signal
         );

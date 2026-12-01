@@ -100,6 +100,28 @@ const connectionRoutes: FastifyPluginAsync = async (fastify) => {
   );
 
   /**
+   * POST /api/connections/:id/refresh
+   * Refreshes OAuth credentials and resets the active MCP session.
+   */
+  fastify.post(
+    '/:id/refresh',
+    {
+      schema: {
+        tags: ['Connections'],
+        summary: 'Refresh OAuth credentials for a connection',
+        params: {
+          type: 'object',
+          required: ['id'],
+          properties: {
+            id: { type: 'string', format: 'uuid' },
+          },
+        },
+      },
+    },
+    connectionController.refresh.bind(connectionController)
+  );
+
+  /**
    * POST /api/connections/connect
    * Unified connection endpoint for token/API-key/basic auth (with rollback) and OAuth2.
    */

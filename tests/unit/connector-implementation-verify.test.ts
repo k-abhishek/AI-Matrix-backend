@@ -165,10 +165,9 @@ describe('Comprehensive Connector Implementation Verification (Tasks 1-8)', () =
       const slackCall = upsertSpy.mock.calls.find((c: any) => c[0].where.key === 'slack');
       expect(slackCall).toBeDefined();
       const slackUpdate = (slackCall as any)![0].update;
-      expect(slackUpdate.type).toBe('NATIVE');
-      expect(slackUpdate.defaultConfig?.serverUrl).toBeUndefined();
-      // Ensure search:read is removed from default scopes
-      expect(slackUpdate.defaultConfig?.defaultScopes).not.toContain('search:read');
+      expect(slackUpdate.type).toBe('MCP');
+      expect(slackUpdate.defaultConfig?.serverUrl).toBe('https://mcp.slack.com/mcp');
+      expect(slackUpdate.transientDataOnly).toBe(true);
     });
   });
 

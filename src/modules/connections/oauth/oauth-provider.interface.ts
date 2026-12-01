@@ -23,4 +23,5 @@ export interface IOAuthProviderHandler {
     codeVerifier?: string | null;
   }): Promise<OAuthTokenResult>;
   refreshToken?(refreshToken: string): Promise<OAuthTokenResult>;
+  revokeToken?(accessToken: string): Promise<void>;
 }

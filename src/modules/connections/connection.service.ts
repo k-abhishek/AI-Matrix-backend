@@ -136,6 +136,9 @@ export class ConnectionService {
     }
 
     const definitionId = await this.resolveDefinitionId(input);
+    const isSlackConnector = input.connectorKey?.toLowerCase() === 'slack';
+    const effectiveBaseUrl = isSlackConnector ? 'https://mcp.slack.com/mcp' : input.baseUrl || null;
+    const effectiveMcpTransport = isSlackConnector ? 'STREAMABLE_HTTP' : input.mcpTransport || null;
 
     const connection = await prisma.$transaction(async (tx) => {
       const created = await tx.connectorConnection.create({
@@ -145,8 +148,8 @@ export class ConnectionService {
           connectorDefinitionId: definitionId,
           name: input.name,
           authType: input.authType,
-          baseUrl: input.baseUrl || null,
-          mcpTransport: input.mcpTransport || null,
+          baseUrl: effectiveBaseUrl,
+          mcpTransport: effectiveMcpTransport,
           config: input.config ?? undefined,
           status: input.credentials ? 'CONNECTED' : 'INITIALIZING',
         },
@@ -344,11 +347,39 @@ export class ConnectionService {
       throw new NotFoundError(`Connection '${connectionId}' not found in workspace`);
     }
 
+    // Close active MCP session and revoke OAuth token best-effort
+    const { default: mcpClientManager } = await import('../mcp/mcp-client.manager');
+    await mcpClientManager.closeSession(connectionId).catch(() => {});
+    await authManager.revokeConnectionToken(connectionId).catch(() => {});
+
     await prisma.connectorConnection.delete({
       where: { id: connectionId },
     });
 
     return true;
+  }
+
+  /**
+   * Manually refreshes OAuth credentials and resets the active MCP session.
+   */
+  async refreshConnection(connectionId: string, workspaceId: string) {
+    const existing = await prisma.connectorConnection.findFirst({
+      where: { id: connectionId, workspaceId },
+    });
+
+    if (!existing) {
+      throw new NotFoundError(`Connection '${connectionId}' not found in workspace`);
+    }
+
+    const refreshed = await authManager.refreshOAuthToken(connectionId);
+    const { default: mcpClientManager } = await import('../mcp/mcp-client.manager');
+    await mcpClientManager.closeSession(connectionId).catch(() => {});
+
+    return {
+      connectionId,
+      status: 'CONNECTED',
+      expiresAt: refreshed.expiresAt,
+    };
   }
 
   /**
@@ -369,8 +400,8 @@ export class ConnectionService {
     const { nativeAdapterRegistry } = await import('../adapters/native/native-adapter.registry');
     const key = conn.connectorDefinition.key.toLowerCase();
 
-    // 1. Native adapter has highest priority
-    if (nativeAdapterRegistry.hasAdapter(key)) {
+    // 1. Native adapter (only for NATIVE connector definitions)
+    if (conn.connectorDefinition.type === 'NATIVE' && nativeAdapterRegistry.hasAdapter(key)) {
       const adapter = nativeAdapterRegistry.getAdapter(key)!;
       try {
         const tools = await adapter.discoverTools({
@@ -569,8 +600,8 @@ export class ConnectionService {
     const { nativeAdapterRegistry } = await import('../adapters/native/native-adapter.registry');
     const key = conn.connectorDefinition.key.toLowerCase();
 
-    // 1. Native adapter
-    if (nativeAdapterRegistry.hasAdapter(key)) {
+    // 1. Native adapter (only for NATIVE connector definitions)
+    if (conn.connectorDefinition.type === 'NATIVE' && nativeAdapterRegistry.hasAdapter(key)) {
       const adapter = nativeAdapterRegistry.getAdapter(key)!;
       const result = await adapter.testConnection({
         id: conn.id,

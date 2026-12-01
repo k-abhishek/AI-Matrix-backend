@@ -1,6 +1,7 @@
 import { ConnectionAuthType } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import credentialVaultService from '../../lib/vault/credential-vault.service';
+import authManager from '../connections/auth.manager';
 import logger from '../../lib/logger';
 import { UnauthorizedError } from '../../lib/errors';
 
@@ -9,7 +10,9 @@ export class McpAuthManager {
    * Retrieves and decrypts connection credentials, validates token expiry,
    * performs automatic token refresh if needed, and returns HTTP auth headers.
    */
-  async getAuthHeaders(connectionId: string): Promise<Record<string, string>> {
+  async getAuthHeadersWithMeta(
+    connectionId: string
+  ): Promise<{ headers: Record<string, string>; expiresAt: Date | null }> {
     const connection = await prisma.connectorConnection.findUnique({
       where: { id: connectionId },
       include: {
@@ -23,21 +26,45 @@ export class McpAuthManager {
     }
 
     if (connection.authType === ConnectionAuthType.NONE) {
-      return {};
+      return { headers: {}, expiresAt: null };
     }
 
     if (!connection.credential) {
-      return {};
+      return { headers: {}, expiresAt: null };
     }
 
-    const decrypted = credentialVaultService.decrypt({
+    let decrypted = credentialVaultService.decrypt({
       encryptedData: connection.credential.encryptedData,
       iv: connection.credential.iv,
       authTag: connection.credential.authTag,
       keyId: connection.credential.keyId,
     });
+    let expiresAt = connection.credential.expiresAt;
 
-    return this.buildHeadersFromDecrypted(connection.authType, decrypted, connection.credential.expiresAt);
+    const isOAuth =
+      connection.authType === ConnectionAuthType.OAUTH2_AUTHORIZATION_CODE ||
+      connection.authType === ConnectionAuthType.OAUTH2_CLIENT_CREDENTIALS;
+
+    if (isOAuth && expiresAt && expiresAt.getTime() - Date.now() < 60000) {
+      if (decrypted.refreshToken) {
+        logger.info(`[McpAuthManager] Proactively refreshing OAuth token for connection '${connectionId}'`);
+        const refreshed = await authManager.refreshOAuthToken(connectionId);
+        decrypted = { ...decrypted, accessToken: refreshed.accessToken };
+        expiresAt = refreshed.expiresAt;
+      } else if (expiresAt.getTime() <= Date.now()) {
+        throw new UnauthorizedError(`OAuth token for connection '${connectionId}' has expired; please reconnect.`);
+      }
+    }
+
+    return {
+      headers: this.buildHeadersFromDecrypted(connection.authType, decrypted, expiresAt),
+      expiresAt,
+    };
+  }
+
+  async getAuthHeaders(connectionId: string): Promise<Record<string, string>> {
+    const { headers } = await this.getAuthHeadersWithMeta(connectionId);
+    return headers;
   }
 
   /**

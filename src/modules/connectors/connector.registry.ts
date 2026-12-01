@@ -19,6 +19,7 @@ export interface SystemConnectorSeed {
   iconKey: string;
   docUrl?: string;
   isAvailable: boolean;
+  transientDataOnly?: boolean;
   defaultConfig?: Record<string, any>;
 }
 
@@ -121,33 +122,41 @@ export const SYSTEM_CONNECTOR_SEEDS: SystemConnectorSeed[] = [
     key: "slack",
     name: "Slack",
     description:
-      "Post messages, inspect channels, and read thread history via Slack API",
-    type: "NATIVE",
+      "Connect your Slack workspace via official Slack MCP (https://mcp.slack.com/mcp) to search messages, read channels and threads, and perform human-approved actions without storing Slack messages.",
+    type: "MCP",
     supportedAuth: ["OAUTH2_AUTHORIZATION_CODE"],
-    recommendedAuth: "BEARER_TOKEN",
+    recommendedAuth: "OAUTH2_AUTHORIZATION_CODE",
     requiresBaseUrl: false,
     iconKey: "slack",
-    docUrl: "https://api.slack.com",
+    docUrl: "https://docs.slack.dev/ai/mcp-server",
     isAvailable: true,
+    transientDataOnly: true,
     authFields: {
-      BEARER_TOKEN: [
-        {
-          name: "token",
-          label: "Bot User OAuth Token",
-          type: "password",
-          placeholder: "xoxb-...",
-          helpText: "Bot User OAuth Token starting with xoxb-",
-          required: true,
-        },
-      ],
       OAUTH2_AUTHORIZATION_CODE: [],
     },
     defaultConfig: {
+      serverUrl: "https://mcp.slack.com/mcp",
+      mcpTransport: "STREAMABLE_HTTP",
+      transientDataOnly: true,
+      defaultConnectionScope: "WORKSPACE_SHARED",
+      requiresApproval: false,
+      oauthScopeType: "user_scope",
       defaultScopes: [
-        "chat:write",
         "channels:read",
         "channels:history",
+        "groups:read",
+        "groups:history",
+        "im:history",
+        "mpim:history",
+        "search:read.public",
+        "search:read.private",
+        "search:read.files",
+        "search:read.users",
         "users:read",
+        "chat:write",
+        "reactions:write",
+        "canvases:read",
+        "canvases:write",
       ],
     },
   },
@@ -382,6 +391,7 @@ export class ConnectorRegistry {
             supportedAuth: seed.supportedAuth,
             iconUrl: null,
             docUrl: seed.docUrl || null,
+            transientDataOnly: Boolean(seed.transientDataOnly),
             defaultConfig: seed.defaultConfig || {},
           },
           create: {
@@ -394,6 +404,7 @@ export class ConnectorRegistry {
             iconUrl: null,
             docUrl: seed.docUrl || null,
             isSystem: true,
+            transientDataOnly: Boolean(seed.transientDataOnly),
             defaultConfig: seed.defaultConfig || {},
           },
         });

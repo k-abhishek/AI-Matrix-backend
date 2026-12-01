@@ -26,6 +26,7 @@ export interface ConnectorDefinitionDTO {
   docUrl?: string | null;
   isAvailable: boolean;
   isSystem?: boolean;
+  transientDataOnly?: boolean;
   defaultConfig?: Record<string, any> | null;
   createdAt?: Date;
   updatedAt?: Date;

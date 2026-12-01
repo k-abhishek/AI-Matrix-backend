@@ -11,6 +11,7 @@ export interface McpClientSession {
   createdAt: Date;
   lastUsedAt: Date;
   isAlive: boolean;
+  tokenExpiresAt?: Date | null;
   serverCapabilities?: Record<string, any>;
   serverInfo?: {
     name: string;
@@ -43,6 +44,7 @@ export interface McpDiscoveredTool {
   inputSchema: Record<string, any>;
   outputSchema?: Record<string, any>;
   schemaHash: string;
+  riskTier?: 'READ' | 'WRITE_LOW' | 'WRITE_HIGH' | 'ADMIN';
   requiresApproval?: boolean;
   rateLimitPerMin?: number;
 }

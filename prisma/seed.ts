@@ -35,6 +35,7 @@ async function main() {
         iconUrl: null,
         docUrl: seed.docUrl || null,
         isSystem: true,
+        transientDataOnly: Boolean(seed.transientDataOnly),
         defaultConfig: seed.defaultConfig || {},
       },
     });

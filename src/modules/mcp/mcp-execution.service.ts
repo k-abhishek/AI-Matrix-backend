@@ -1,5 +1,6 @@
 import prisma from '../../lib/prisma';
 import mcpClientManager from './mcp-client.manager';
+import authManager from '../connections/auth.manager';
 import { McpCallToolParams } from './mcp.types';
 import { ToolExecutionResult } from '../adapters/base.adapter';
 import { BadRequestError } from '../../lib/errors';
@@ -34,18 +35,44 @@ export class McpExecutionService {
     }, timeoutMs);
 
     try {
-      const client = await mcpClientManager.getClient(connectionId);
+      let response: any;
+      try {
+        const client = await mcpClientManager.getClient(connectionId);
+        response = await client.callTool(
+          {
+            name: toolName,
+            arguments: parameters,
+          },
+          undefined,
+          {
+            signal: abortController.signal,
+          }
+        );
+      } catch (callErr: any) {
+        const errMsg = String(callErr?.message || '');
+        const isAuthFailure =
+          callErr?.code === 401 ||
+          callErr?.status === 401 ||
+          /\b401\b|unauthorized|invalid_token|expired/i.test(errMsg);
 
-      const response = await client.callTool(
-        {
-          name: toolName,
-          arguments: parameters,
-        },
-        undefined,
-        {
-          signal: abortController.signal,
+        if (isAuthFailure && !abortController.signal.aborted) {
+          logger.warn(`[McpExecutionService] Auth failure for '${connectionId}', attempting OAuth refresh and single retry`);
+          await authManager.refreshOAuthToken(connectionId);
+          const refreshedClient = await mcpClientManager.refreshSession(connectionId);
+          response = await refreshedClient.callTool(
+            {
+              name: toolName,
+              arguments: parameters,
+            },
+            undefined,
+            {
+              signal: abortController.signal,
+            }
+          );
+        } else {
+          throw callErr;
         }
-      );
+      }
 
       clearTimeout(timeoutHandle);
       const durationMs = Date.now() - startTime;

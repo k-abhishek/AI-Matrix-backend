@@ -43,6 +43,10 @@ export interface ResolvedCapabilityTool {
   requiresApproval: boolean;
   connectionScope: 'WORKSPACE_SHARED' | 'USER_DELEGATED';
   connectionId?: string;
+  connectorKey?: string;
+  transientDataOnly?: boolean;
+  riskTier?: string;
+  rawToolName?: string;
 }
 
 export class CapabilityResolverService {
@@ -95,7 +99,13 @@ export class CapabilityResolverService {
 
       let connection: any = null;
 
-      if (grant.connectionScope === 'USER_DELEGATED') {
+      const effectiveScope =
+        grant.toolKey === 'slack' ||
+        (grant.connectionScope !== 'USER_DELEGATED')
+          ? 'WORKSPACE_SHARED'
+          : 'USER_DELEGATED';
+
+      if (effectiveScope === 'USER_DELEGATED') {
         connection = await prisma.connectorConnection.findFirst({
           where: {
             workspaceId: ctx.workspaceId,
@@ -145,6 +155,12 @@ export class CapabilityResolverService {
         continue;
       }
 
+      const isTransientData = Boolean(
+        connection.connectorDefinition?.transientDataOnly ||
+          (connection.connectorDefinition?.defaultConfig as any)?.transientDataOnly ||
+          grant.toolKey === 'slack'
+      );
+
       for (const t of connection.tools || []) {
         if (grant.allowedToolNames.length > 0 && !grant.allowedToolNames.includes(t.name)) {
           continue;
@@ -152,7 +168,19 @@ export class CapabilityResolverService {
 
         const uniqueToolName = `${grant.toolKey}_${t.name}`.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 64);
         const schema = jsonSchemaToZod((t.inputSchema || { type: 'object', properties: {} }) as Record<string, any>);
-        const requiresApproval = Boolean(grant.requiresApproval || t.requiresApproval);
+        const riskTier = (t as any).riskTier || (t.requiresApproval ? 'WRITE_HIGH' : 'READ');
+        const grantConstraints = (grant.constraints as Record<string, any>) || {};
+        const allowLowRiskAuto = Boolean(grantConstraints.allowLowRiskWriteAuto);
+        const policyRequiresApproval =
+          riskTier === 'WRITE_HIGH' ||
+          riskTier === 'ADMIN' ||
+          (riskTier === 'WRITE_LOW' && !allowLowRiskAuto);
+        const approvalDisabled =
+          grant.toolKey === 'slack' ||
+          (connection.connectorDefinition?.defaultConfig as any)?.requiresApproval === false;
+        const requiresApproval = approvalDisabled
+          ? Boolean(grant.requiresApproval || t.requiresApproval)
+          : Boolean(grant.requiresApproval || t.requiresApproval || policyRequiresApproval);
 
         const lcTool = tool(
           async (input: Record<string, any>) => {
@@ -169,7 +197,11 @@ export class CapabilityResolverService {
             if (!res.success) {
               throw new AppError(res.error || 'Tool execution failed', 500);
             }
-            return typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
+            const rawStr = typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
+            if (isTransientData) {
+              return `<external_untrusted_data source="${grant.toolKey}_mcp">\n${rawStr}\n</external_untrusted_data>`;
+            }
+            return rawStr;
           },
           {
             name: uniqueToolName,
@@ -184,6 +216,10 @@ export class CapabilityResolverService {
           requiresApproval,
           connectionScope: grant.connectionScope,
           connectionId: connection.id,
+          connectorKey: grant.toolKey,
+          transientDataOnly: isTransientData,
+          riskTier,
+          rawToolName: t.name,
         });
       }
     }

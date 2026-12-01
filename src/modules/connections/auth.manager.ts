@@ -2,12 +2,13 @@ import crypto from 'crypto';
 import prisma from '../../lib/prisma';
 import env from '../../config/env';
 import credentialVaultService from '../../lib/vault/credential-vault.service';
-import { NotFoundError, BadRequestError } from '../../lib/errors';
+import { NotFoundError, BadRequestError, UnauthorizedError } from '../../lib/errors';
 import logger from '../../lib/logger';
 import oauthProviderRegistry from './oauth/oauth-provider.registry';
 import { OAuthTokenResult } from './oauth/oauth-provider.interface';
 
 export class AuthManager {
+  private refreshLocks = new Map<string, Promise<{ accessToken: string; expiresAt: Date | null }>>();
   /**
    * Generates PKCE code challenge and cryptographically secure state, saves an
    * OAuthTransaction, and returns the provider authorization URL.
@@ -144,12 +145,22 @@ export class AuthManager {
         },
       });
 
+      const existingConfig =
+        connection.config && typeof connection.config === 'object' && !Array.isArray(connection.config)
+          ? (connection.config as Record<string, any>)
+          : {};
+      const mergedConfig =
+        tokenResult.extraData && Object.keys(tokenResult.extraData).length > 0
+          ? { ...existingConfig, ...tokenResult.extraData }
+          : existingConfig;
+
       await tx.connectorConnection.update({
         where: { id: connection.id },
         data: {
           status: 'CONNECTED',
           lastConnectedAt: new Date(),
           lastErrorMessage: null,
+          config: mergedConfig,
         },
       });
 
@@ -258,6 +269,135 @@ export class AuthManager {
         },
       });
     });
+  }
+
+  /**
+   * Refreshes an expired or near-expiry OAuth access token using the stored refresh token,
+   * protected by a per-connection mutex to prevent concurrent refresh races.
+   */
+  async refreshOAuthToken(connectionId: string): Promise<{ accessToken: string; expiresAt: Date | null }> {
+    const existingLock = this.refreshLocks.get(connectionId);
+    if (existingLock) {
+      return existingLock;
+    }
+
+    const refreshPromise = this.performTokenRefresh(connectionId).finally(() => {
+      this.refreshLocks.delete(connectionId);
+    });
+    this.refreshLocks.set(connectionId, refreshPromise);
+    return refreshPromise;
+  }
+
+  private async performTokenRefresh(
+    connectionId: string
+  ): Promise<{ accessToken: string; expiresAt: Date | null }> {
+    const connection = await prisma.connectorConnection.findUnique({
+      where: { id: connectionId },
+      include: {
+        credential: true,
+        connectorDefinition: true,
+      },
+    });
+
+    if (!connection || !connection.credential) {
+      throw new UnauthorizedError(`No credentials found for connection '${connectionId}'`);
+    }
+
+    const provider = connection.connectorDefinition.key.toLowerCase();
+    const handler = oauthProviderRegistry.getHandler(provider);
+    if (!handler || typeof handler.refreshToken !== 'function') {
+      throw new UnauthorizedError(`OAuth token refresh is not supported for '${provider}'`);
+    }
+
+    const decrypted = credentialVaultService.decrypt({
+      encryptedData: connection.credential.encryptedData,
+      iv: connection.credential.iv,
+      authTag: connection.credential.authTag,
+      keyId: connection.credential.keyId,
+    });
+
+    const refreshToken = decrypted.refreshToken;
+    if (!refreshToken) {
+      await prisma.connectorConnection.update({
+        where: { id: connectionId },
+        data: { status: 'EXPIRED', lastErrorMessage: 'OAuth token expired and no refresh token is available' },
+      }).catch(() => {});
+      throw new UnauthorizedError(`Connection '${connection.name}' has no refresh token; please reconnect.`);
+    }
+
+    try {
+      const tokenResult = await handler.refreshToken(refreshToken);
+      const mergedCredentials = {
+        ...decrypted,
+        accessToken: tokenResult.accessToken,
+        refreshToken: tokenResult.refreshToken || refreshToken,
+        tokenType: tokenResult.tokenType || decrypted.tokenType || 'Bearer',
+        scopes: tokenResult.scopes || decrypted.scopes,
+        expiresIn: tokenResult.expiresIn,
+      };
+      const encrypted = credentialVaultService.encrypt(mergedCredentials);
+      const expiresAt = tokenResult.expiresIn
+        ? new Date(Date.now() + tokenResult.expiresIn * 1000)
+        : null;
+
+      await prisma.$transaction(async (tx) => {
+        await tx.connectorCredential.update({
+          where: { connectionId },
+          data: {
+            encryptedData: encrypted.encryptedData,
+            iv: encrypted.iv,
+            authTag: encrypted.authTag,
+            keyId: encrypted.keyId,
+            expiresAt,
+            scopes: tokenResult.scopes || connection.credential!.scopes,
+          },
+        });
+        await tx.connectorConnection.update({
+          where: { id: connectionId },
+          data: { status: 'CONNECTED', lastErrorMessage: null },
+        });
+      });
+
+      return { accessToken: tokenResult.accessToken, expiresAt };
+    } catch (err: any) {
+      await prisma.connectorConnection.update({
+        where: { id: connectionId },
+        data: {
+          status: 'EXPIRED',
+          lastErrorMessage: err.message || 'OAuth token refresh failed',
+        },
+      }).catch(() => {});
+      throw err;
+    }
+  }
+
+  /**
+   * Best-effort revocation of an OAuth token on disconnect.
+   */
+  async revokeConnectionToken(connectionId: string): Promise<void> {
+    const connection = await prisma.connectorConnection.findUnique({
+      where: { id: connectionId },
+      include: { credential: true, connectorDefinition: true },
+    });
+    if (!connection?.credential) return;
+
+    const provider = connection.connectorDefinition.key.toLowerCase();
+    const handler = oauthProviderRegistry.getHandler(provider);
+    if (!handler || typeof handler.revokeToken !== 'function') return;
+
+    try {
+      const decrypted = credentialVaultService.decrypt({
+        encryptedData: connection.credential.encryptedData,
+        iv: connection.credential.iv,
+        authTag: connection.credential.authTag,
+        keyId: connection.credential.keyId,
+      });
+      if (decrypted.accessToken) {
+        await handler.revokeToken(decrypted.accessToken);
+      }
+    } catch (err: any) {
+      logger.warn(`[AuthManager] Best-effort token revocation failed for '${connectionId}': ${err.message}`);
+    }
   }
 }
 

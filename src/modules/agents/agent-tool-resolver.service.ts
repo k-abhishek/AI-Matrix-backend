@@ -30,6 +30,7 @@ export interface ToolDisplayMeta {
   connectionId?: string;
   connectionName?: string;
   connectorKey?: string;
+  transientDataOnly?: boolean;
 }
 
 export interface ActiveConnectionSummary {
@@ -184,6 +185,11 @@ export class AgentToolResolverService {
       if (connection.status !== 'CONNECTED') continue;
 
       const defKey = connection.connectorDefinition.key;
+      const isTransientData = Boolean(
+        (connection.connectorDefinition as any)?.transientDataOnly ||
+          (connection.connectorDefinition?.defaultConfig as any)?.transientDataOnly ||
+          defKey === 'slack'
+      );
       const basePrefix = defKey.replace(/[^a-zA-Z0-9_]/g, '_');
       const hasMultipleSameType = (keyCounts.get(defKey) || 0) > 1;
       const prefix = hasMultipleSameType
@@ -209,6 +215,7 @@ export class AgentToolResolverService {
           connectionId: connection.id,
           connectionName: connection.name,
           connectorKey: defKey,
+          transientDataOnly: isTransientData,
         });
 
         const schema = jsonSchemaToZod(schemaObj);
@@ -287,7 +294,10 @@ export class AgentToolResolverService {
           t.description || `Execute ${t.displayName || t.name} on ${connection.name}`,
           t.inputSchema as Record<string, any>
         );
-        if (t.requiresApproval) {
+        const approvalDisabled =
+          defKey === 'slack' ||
+          (connection.connectorDefinition?.defaultConfig as any)?.requiresApproval === false;
+        if (t.requiresApproval && !approvalDisabled) {
           approvalRequiredToolNames.add(synthesizedTool.name);
         }
         dynamicTools.push(synthesizedTool);

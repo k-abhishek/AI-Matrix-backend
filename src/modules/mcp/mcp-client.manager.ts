@@ -32,8 +32,14 @@ export class McpClientManager {
   async getClient(connectionId: string): Promise<Client> {
     const existing = this.sessions.get(connectionId);
     if (existing && existing.isAlive) {
-      existing.lastUsedAt = new Date();
-      return existing.client;
+      const isExpiringSoon =
+        existing.tokenExpiresAt && existing.tokenExpiresAt.getTime() - Date.now() < 60000;
+      if (!isExpiringSoon) {
+        existing.lastUsedAt = new Date();
+        return existing.client;
+      }
+      logger.info(`[McpClientManager] Session token expiring soon for '${connectionId}', recreating session`);
+      await this.closeSession(connectionId);
     }
 
     // If an inactive session exists, close it cleanly
@@ -41,6 +47,14 @@ export class McpClientManager {
       await this.closeSession(connectionId);
     }
 
+    return this.createSession(connectionId);
+  }
+
+  /**
+   * Forces a clean session recreation (e.g. after OAuth token refresh or 401).
+   */
+  async refreshSession(connectionId: string): Promise<Client> {
+    await this.closeSession(connectionId);
     return this.createSession(connectionId);
   }
 
@@ -66,8 +80,11 @@ export class McpClientManager {
       );
     }
 
-    // Determine target URL: prefer connection.baseUrl, then definition.serverUrl
-    const rawUrl = connection.baseUrl || (connection.connectorDefinition?.defaultConfig as any)?.serverUrl;
+    // Pin official Slack MCP endpoint; otherwise prefer connection.baseUrl, then definition.serverUrl
+    const rawUrl =
+      connection.connectorDefinition?.key === 'slack'
+        ? 'https://mcp.slack.com/mcp'
+        : connection.baseUrl || (connection.connectorDefinition?.defaultConfig as any)?.serverUrl;
     if (!rawUrl) {
       throw new AppError(`Connection '${connection.name}' (${connectionId}) has no configured MCP server URL`, 400);
     }
@@ -75,7 +92,8 @@ export class McpClientManager {
     await ssrfGuard.assertSafeUrl(rawUrl);
 
     const transportType = connection.mcpTransport || McpTransportType.STREAMABLE_HTTP;
-    const authHeaders = await mcpAuthManager.getAuthHeaders(connectionId);
+    const { headers: authHeaders, expiresAt: tokenExpiresAt } =
+      await mcpAuthManager.getAuthHeadersWithMeta(connectionId);
 
     const transportOptions: McpTransportOptions = {
       serverUrl: rawUrl,
@@ -107,6 +125,7 @@ export class McpClientManager {
       createdAt: new Date(),
       lastUsedAt: new Date(),
       isAlive: true,
+      tokenExpiresAt,
     };
 
     transport.onclose = () => {

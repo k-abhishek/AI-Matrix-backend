@@ -35,6 +35,8 @@ export interface ToolExecutionContext {
   config?: Record<string, any>;
   baseUrl?: string | null;
   timeoutMs?: number;
+  timezone?: string;
+  userTime?: string;
 }
 
 export interface ToolExecutionResult {

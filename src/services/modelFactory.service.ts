@@ -207,6 +207,7 @@ export class ModelFactoryService {
           maxRetries,
           streaming,
           think: false,
+          numCtx: env.OLLAMA_NUM_CTX,
         });
 
         return { model, provider, modelName };

@@ -26,7 +26,8 @@ const GOOGLE_WORKSPACE_TOOLS: ScopedToolDefinition[] = [
     tool: {
       name: 'list_messages',
       displayName: 'List Gmail Messages',
-      description: 'Lists or searches messages in the connected Gmail inbox using Gmail search filters.',
+      description:
+        'Lists or searches messages in the connected Gmail inbox using Gmail search filters, returning each message with its subject, sender, recipient, date, snippet, and decoded text body.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -380,6 +381,110 @@ export class GmailNativeAdapter extends BaseNativeAdapter {
       .map((entry) => entry.tool);
   }
 
+  private formatLocalTimestamp(value: string | number | undefined, timezone?: string): string | undefined {
+    if (value === undefined || value === null || value === '') return undefined;
+    const date =
+      typeof value === 'number' || /^\d+$/.test(String(value).trim())
+        ? new Date(Number(value))
+        : new Date(String(value));
+    if (Number.isNaN(date.getTime())) return undefined;
+
+    try {
+      return new Intl.DateTimeFormat('en-US', {
+        ...(timezone ? { timeZone: timezone } : {}),
+        year: 'numeric',
+        month: 'short',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true,
+        timeZoneName: 'short',
+      }).format(date);
+    } catch {
+      return date.toISOString();
+    }
+  }
+
+  private decodeBase64Url(data?: string): string {
+    if (!data) return '';
+    try {
+      const normalized = data.replace(/-/g, '+').replace(/_/g, '/');
+      return Buffer.from(normalized, 'base64').toString('utf8');
+    } catch {
+      return '';
+    }
+  }
+
+  private extractEmailBody(payload: any, maxChars = 1500): string {
+    if (!payload) return '';
+    let plainText = '';
+    let htmlText = '';
+
+    const walk = (part: any) => {
+      if (!part) return;
+      const mime = String(part.mimeType || '').toLowerCase();
+      if (part.body?.data) {
+        const decoded = this.decodeBase64Url(part.body.data);
+        if (mime === 'text/plain' && !plainText) {
+          plainText = decoded;
+        } else if (mime === 'text/html' && !htmlText) {
+          htmlText = decoded;
+        } else if (!mime.startsWith('multipart/') && !plainText) {
+          plainText = decoded;
+        }
+      }
+      if (Array.isArray(part.parts)) {
+        for (const child of part.parts) {
+          walk(child);
+        }
+      }
+    };
+
+    walk(payload);
+
+    let text = plainText.trim();
+    if (!text && htmlText) {
+      text = htmlText
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&amp;/gi, '&')
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/\s+/g, ' ')
+        .trim();
+    }
+
+    if (text.length > maxChars) {
+      return `${text.slice(0, maxChars)}... [truncated]`;
+    }
+    return text;
+  }
+
+  private formatGmailMessage(raw: any, timezone?: string, maxBodyChars = 1500) {
+    const headers: Array<{ name?: string; value?: string }> = raw?.payload?.headers || [];
+    const getHeader = (name: string) =>
+      headers.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value || '';
+
+    const date = getHeader('Date');
+    const localDate = this.formatLocalTimestamp(raw?.internalDate || date, timezone);
+    const body = this.extractEmailBody(raw?.payload, maxBodyChars) || raw?.snippet || '';
+
+    return {
+      id: raw?.id,
+      threadId: raw?.threadId,
+      subject: getHeader('Subject') || '(No Subject)',
+      from: getHeader('From'),
+      to: getHeader('To'),
+      date,
+      localDate,
+      snippet: raw?.snippet || '',
+      labelIds: raw?.labelIds || [],
+      body,
+    };
+  }
+
   async executeTool(
     toolName: string,
     params: Record<string, any>,
@@ -405,7 +510,7 @@ export class GmailNativeAdapter extends BaseNativeAdapter {
       if (toolName === 'list_messages') {
         const queryParams = new URLSearchParams();
         if (params.q) queryParams.set('q', params.q);
-        if (params.maxResults) queryParams.set('maxResults', String(params.maxResults));
+        queryParams.set('maxResults', String(params.maxResults || 10));
 
         const res = await fetch(`${this.GMAIL_API_URL}/messages?${queryParams.toString()}`, {
           method: 'GET',
@@ -415,8 +520,46 @@ export class GmailNativeAdapter extends BaseNativeAdapter {
           },
         });
         if (!res.ok) throw new Error(`Gmail list_messages failed (${res.status}): ${await res.text()}`);
-        const data = await res.json();
-        return { success: true, data, durationMs: Date.now() - startTime };
+        const data = (await res.json()) as {
+          messages?: Array<{ id: string; threadId?: string }>;
+          nextPageToken?: string;
+          resultSizeEstimate?: number;
+        };
+
+        const rawList = Array.isArray(data.messages) ? data.messages.slice(0, 20) : [];
+        const hydratedMessages = await Promise.all(
+          rawList.map(async (item) => {
+            try {
+              const msgRes = await fetch(
+                `${this.GMAIL_API_URL}/messages/${encodeURIComponent(item.id)}?format=full`,
+                {
+                  method: 'GET',
+                  headers: {
+                    Authorization: `Bearer ${token}`,
+                    Accept: 'application/json',
+                  },
+                }
+              );
+              if (!msgRes.ok) {
+                return { id: item.id, threadId: item.threadId };
+              }
+              const msgData = await msgRes.json();
+              return this.formatGmailMessage(msgData, context.timezone, 800);
+            } catch {
+              return { id: item.id, threadId: item.threadId };
+            }
+          })
+        );
+
+        return {
+          success: true,
+          data: {
+            messages: hydratedMessages,
+            nextPageToken: data.nextPageToken,
+            resultSizeEstimate: data.resultSizeEstimate,
+          },
+          durationMs: Date.now() - startTime,
+        };
       }
 
       if (toolName === 'get_message') {
@@ -430,7 +573,11 @@ export class GmailNativeAdapter extends BaseNativeAdapter {
         });
         if (!res.ok) throw new Error(`Gmail get_message failed (${res.status}): ${await res.text()}`);
         const data = await res.json();
-        return { success: true, data, durationMs: Date.now() - startTime };
+        return {
+          success: true,
+          data: this.formatGmailMessage(data, context.timezone, 2500),
+          durationMs: Date.now() - startTime,
+        };
       }
 
       if (toolName === 'list_calendar_events') {
@@ -439,6 +586,7 @@ export class GmailNativeAdapter extends BaseNativeAdapter {
         if (params.timeMin) queryParams.set('timeMin', params.timeMin);
         if (params.timeMax) queryParams.set('timeMax', params.timeMax);
         if (params.q) queryParams.set('q', params.q);
+        if (context.timezone) queryParams.set('timeZone', context.timezone);
         queryParams.set('maxResults', String(params.maxResults || 10));
 
         const res = await fetch(`${this.CALENDAR_API_URL}/calendars/${calendarId}/events?${queryParams.toString()}`, {
@@ -449,7 +597,20 @@ export class GmailNativeAdapter extends BaseNativeAdapter {
           },
         });
         if (!res.ok) throw new Error(`Calendar list_calendar_events failed (${res.status}): ${await res.text()}`);
-        const data = await res.json();
+        const data = (await res.json()) as any;
+        if (Array.isArray(data?.items) && context.timezone) {
+          data.items = data.items.map((ev: any) => ({
+            ...ev,
+            localStart: this.formatLocalTimestamp(
+              ev?.start?.dateTime || ev?.start?.date,
+              context.timezone
+            ),
+            localEnd: this.formatLocalTimestamp(
+              ev?.end?.dateTime || ev?.end?.date,
+              context.timezone
+            ),
+          }));
+        }
         return { success: true, data, durationMs: Date.now() - startTime };
       }
 
@@ -495,7 +656,13 @@ export class GmailNativeAdapter extends BaseNativeAdapter {
           },
         });
         if (!res.ok) throw new Error(`Drive list_drive_files failed (${res.status}): ${await res.text()}`);
-        const data = await res.json();
+        const data = (await res.json()) as any;
+        if (Array.isArray(data?.files) && context.timezone) {
+          data.files = data.files.map((f: any) => ({
+            ...f,
+            modifiedTimeLocal: this.formatLocalTimestamp(f?.modifiedTime, context.timezone),
+          }));
+        }
         return { success: true, data, durationMs: Date.now() - startTime };
       }
 

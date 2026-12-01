@@ -18,13 +18,20 @@ import { AgentRun, AgentExecutionEvent } from '../../models/AgentRun';
 import { IChatCitation, IChatMessage, IChatStep, IToolCall } from '../../models/ChatThread';
 import contextWindowService from '../../services/contextWindow.service';
 import { indianLegalResearchTool, vectorKnowledgeBaseTool, webSearchTool } from '../../tools';
-import { inferStatusPhase } from '../agents/agent-tool-resolver.service';
+import agentToolResolverService, {
+  ActiveConnectionSummary,
+  ToolDisplayMeta,
+  inferStatusPhase,
+} from '../agents/agent-tool-resolver.service';
+import logger from '../../lib/logger';
 
 export interface ExecuteAgentInput {
   agentId: string;
   prompt: string;
   chatId?: string;
   versionId?: string;
+  timezone?: string;
+  userTime?: string;
 }
 
 export interface StreamAgentInput {
@@ -32,6 +39,8 @@ export interface StreamAgentInput {
   agentId?: string;
   prompt?: string;
   versionId?: string;
+  timezone?: string;
+  userTime?: string;
 }
 
 export interface RuntimeStreamCallbacks {
@@ -208,13 +217,31 @@ export class AgentRuntimeService {
           instructions: s.skillVersion!.instructions,
         }));
 
-      // Resolve Tool Grants (WORKSPACE_SHARED & USER_DELEGATED)
+      // Resolve Tool Grants (WORKSPACE_SHARED & USER_DELEGATED) + bound/active connectors
       const { tools: grantedTools, connectionErrors } =
         await capabilityResolverService.resolveAgentGrants(ctx, agent.id, null);
 
-      const approvalRequiredTools = new Set(
-        grantedTools.filter((t) => t.requiresApproval).map((t) => t.toolKey)
+      const connectorResolved = await this.resolveConnectorToolsSafe(
+        ctx,
+        agent.id,
+        true,
+        input.timezone,
+        input.userTime
       );
+      const grantedToolNames = new Set(grantedTools.map((t) => t.toolKey));
+      const extraConnectorTools = connectorResolved.tools.filter(
+        (t) => !grantedToolNames.has(t.name)
+      );
+
+      const approvalRequiredTools = new Set([
+        ...grantedTools.filter((t) => t.requiresApproval).map((t) => t.toolKey),
+        ...connectorResolved.approvalRequiredToolNames,
+      ]);
+
+      const allRuntimeTools = [
+        ...grantedTools.map((t) => t.langchainTool),
+        ...extraConnectorTools,
+      ];
 
       const toolSetHash = crypto
         .createHash('sha256')
@@ -222,7 +249,7 @@ export class AgentRuntimeService {
           JSON.stringify({
             kbs: knowledgeBaseIds,
             skills: skills.map((s) => s.key),
-            tools: grantedTools.map((t) => t.toolKey),
+            tools: allRuntimeTools.map((t) => t.name),
           })
         )
         .digest('hex')
@@ -241,12 +268,17 @@ export class AgentRuntimeService {
 
         compiledGraph = graphBuilderService.buildGraph({
           model,
-          systemInstructions: version.systemInstructions,
+          systemInstructions: this.appendRuntimePromptContext(
+            version.systemInstructions,
+            connectorResolved.activeConnections,
+            input.timezone,
+            input.userTime
+          ),
           maxIterations: version.maxIterations,
           workspaceId: ctx.workspaceId,
           knowledgeBaseIds,
           skills,
-          tools: grantedTools.map((t) => t.langchainTool),
+          tools: allRuntimeTools,
           approvalRequiredTools,
           checkpointer: mongoCheckpointSaver,
           onApprovalInterrupt: async ({ toolName, args }) => {
@@ -301,7 +333,11 @@ export class AgentRuntimeService {
           : JSON.stringify(lastMsg?.content ?? '');
 
       const seenUrls = new Set<string>();
-      const { toolCalls, citations, steps } = this.extractFromMessages(resultMessages, seenUrls);
+      const { toolCalls, citations, steps } = this.extractFromMessages(
+        resultMessages,
+        seenUrls,
+        connectorResolved.toolMetaMap
+      );
 
       await chatRepository.appendMessages(chatId, [
         { role: 'user', content: input.prompt, createdAt: new Date() },
@@ -382,7 +418,14 @@ export class AgentRuntimeService {
     };
   }
 
-  private getToolMeta(toolName: string): { taskName: string; statusPhase: string } {
+  private getToolMeta(
+    toolName: string,
+    toolMetaMap?: Map<string, ToolDisplayMeta>
+  ): { taskName: string; statusPhase: string } {
+    const mapped = toolMetaMap?.get(toolName);
+    if (mapped) {
+      return { taskName: mapped.taskName, statusPhase: mapped.statusPhase };
+    }
     if (toolName === 'search_knowledge_base') {
       return { taskName: 'Knowledge Base: Search', statusPhase: 'Searching' };
     }
@@ -396,6 +439,70 @@ export class AgentRuntimeService {
       taskName: toolName,
       statusPhase: inferStatusPhase(toolName, false),
     };
+  }
+
+  private appendRuntimePromptContext(
+    baseInstructions: string,
+    activeConnections: ActiveConnectionSummary[],
+    timezone?: string,
+    userTime?: string
+  ): string {
+    const resolvedTz =
+      timezone?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    let formattedLocalTime = userTime?.trim();
+    if (!formattedLocalTime) {
+      try {
+        formattedLocalTime = new Intl.DateTimeFormat('en-CA', {
+          timeZone: resolvedTz,
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hour12: false,
+          timeZoneName: 'shortOffset',
+        }).format(new Date());
+      } catch {
+        formattedLocalTime = new Date().toISOString();
+      }
+    }
+
+    let prompt = `${baseInstructions}\n\nCurrent user local time: ${formattedLocalTime} (Timezone: ${resolvedTz}). Use this local time and timezone when interpreting relative dates/times (such as "today", "tomorrow", "latest", or "this week") and when presenting timestamps or calendar events to the user.\n\nWhen tool results (such as web_search or connector tools) are returned, always synthesize and summarize those results to directly answer the user's question. Never ask the user to repeat or provide their question when a question and tool results are already in the conversation.`;
+
+    if (!activeConnections.length) return prompt;
+    const connectionLines = activeConnections
+      .map((c) => `- ${c.name} (${c.connectorName}, ${c.toolCount} tools)`)
+      .join('\n');
+    return `${prompt}\n\nYou also have access to the user's connected integrations:\n${connectionLines}\n\nUse these tools whenever the user's request involves data or actions from those services. Never claim you lack access to the user's accounts or emails when a relevant connected integration tool is available. If a tool returns APPROVAL_REQUIRED, inform the user that confirmation is needed in the approval prompt before the action can run.`;
+  }
+
+  private async resolveConnectorToolsSafe(
+    ctx: WorkspaceContext,
+    agentId: string,
+    approvalConfirmed: boolean,
+    timezone?: string,
+    userTime?: string
+  ) {
+    try {
+      return await agentToolResolverService.resolveToolsWithMeta({
+        agentId,
+        workspaceId: ctx.workspaceId,
+        userId: ctx.userId,
+        orgRole: ctx.orgRole,
+        approvalConfirmed,
+        timezone,
+        userTime,
+      });
+    } catch (err: any) {
+      logger.warn(`[AgentRuntimeService] Could not resolve connector tools: ${err.message}`);
+      return {
+        tools: [] as any[],
+        toolMetaMap: new Map<string, ToolDisplayMeta>(),
+        activeConnections: [] as ActiveConnectionSummary[],
+        approvalRequiredToolNames: new Set<string>(),
+      };
+    }
   }
 
   private extractCitationsFromOutput(rawOutput: any, seenUrls: Set<string>): IChatCitation[] {
@@ -430,7 +537,8 @@ export class AgentRuntimeService {
 
   private extractFromMessages(
     messages: any[],
-    seenUrls: Set<string>
+    seenUrls: Set<string>,
+    toolMetaMap?: Map<string, ToolDisplayMeta>
   ): { toolCalls: IToolCall[]; citations: IChatCitation[]; steps: IChatStep[] } {
     const toolCalls: IToolCall[] = [];
     const citations: IChatCitation[] = [];
@@ -441,7 +549,7 @@ export class AgentRuntimeService {
       if (rawMsg?.tool_calls && Array.isArray(rawMsg.tool_calls)) {
         for (const tc of rawMsg.tool_calls) {
           const toolName = tc.name || 'tool';
-          const meta = this.getToolMeta(toolName);
+          const meta = this.getToolMeta(toolName, toolMetaMap);
           toolCalls.push({
             name: toolName,
             taskName: meta.taskName,
@@ -491,6 +599,8 @@ export class AgentRuntimeService {
       runId: string;
       chatId: string;
       streaming: boolean;
+      timezone?: string;
+      userTime?: string;
     }
   ) {
     if (!params.agentId || !params.versionId) {
@@ -498,19 +608,42 @@ export class AgentRuntimeService {
         temperature: 0.7,
         streaming: params.streaming,
       });
+      const connectorResolved = await this.resolveConnectorToolsSafe(
+        ctx,
+        'default-assistant',
+        false,
+        params.timezone,
+        params.userTime
+      );
+      const baseSystemInstructions =
+        'You are a helpful and intelligent AI assistant Matrix. Provide concise, accurate answers. For questions involving Indian law, statutes, constitutional rights, employment/labour disputes, corporate compliance, criminal/civil procedure, taxation, or legal remedies, invoke the indian_legal_research tool first, pass relevant facts (including state and incident date if mentioned), and present your final answer in clear, conversational Markdown with headings, bullet points, verified citations. Never output raw JSON or wrap your response in a ```json code block.';
       const compiledGraph = graphBuilderService.buildGraph({
         model,
-        systemInstructions:
-          'You are a helpful and intelligent AI assistant Matrix. Provide concise, accurate answers. For questions involving Indian law, statutes, constitutional rights, employment/labour disputes, corporate compliance, criminal/civil procedure, taxation, or legal remedies, invoke the indian_legal_research tool first, pass relevant facts (including state and incident date if mentioned), and present your final answer in clear, conversational Markdown with headings, bullet points, verified citations, and a clean "**Disclaimer:** ..." note (never wrap paragraphs in "***" or add trailing asterisks). Never output raw JSON or wrap your response in a ```json code block.',
+        systemInstructions: this.appendRuntimePromptContext(
+          baseSystemInstructions,
+          connectorResolved.activeConnections,
+          params.timezone,
+          params.userTime
+        ),
         maxIterations: 15,
         workspaceId: ctx.workspaceId,
         knowledgeBaseIds: [],
         skills: [],
-        tools: [vectorKnowledgeBaseTool, webSearchTool, indianLegalResearchTool],
+        tools: [
+          ...connectorResolved.tools,
+          vectorKnowledgeBaseTool,
+          webSearchTool,
+          indianLegalResearchTool,
+        ],
         approvalRequiredTools: new Set(),
         checkpointer: mongoCheckpointSaver,
       });
-      return { compiledGraph, maxIterations: 15, timeoutMs: 60000 };
+      return {
+        compiledGraph,
+        maxIterations: 15,
+        timeoutMs: 60000,
+        toolMetaMap: connectorResolved.toolMetaMap,
+      };
     }
 
     const agent = await prisma.agent.findUnique({
@@ -569,9 +702,21 @@ export class AgentRuntimeService {
       agent.id,
       null
     );
-    const approvalRequiredTools = new Set(
-      grantedTools.filter((t) => t.requiresApproval).map((t) => t.toolKey)
+    const connectorResolved = await this.resolveConnectorToolsSafe(
+      ctx,
+      agent.id,
+      true,
+      params.timezone,
+      params.userTime
     );
+    const grantedToolNames = new Set(grantedTools.map((t) => t.toolKey));
+    const extraConnectorTools = connectorResolved.tools.filter(
+      (t) => !grantedToolNames.has(t.name)
+    );
+    const approvalRequiredTools = new Set([
+      ...grantedTools.filter((t) => t.requiresApproval).map((t) => t.toolKey),
+      ...connectorResolved.approvalRequiredToolNames,
+    ]);
 
     const { model } = modelFactoryService.createModel({
       provider: (version.provider as ModelProvider) || undefined,
@@ -582,12 +727,17 @@ export class AgentRuntimeService {
 
     const compiledGraph = graphBuilderService.buildGraph({
       model,
-      systemInstructions: version.systemInstructions,
+      systemInstructions: this.appendRuntimePromptContext(
+        version.systemInstructions,
+        connectorResolved.activeConnections,
+        params.timezone,
+        params.userTime
+      ),
       maxIterations: version.maxIterations,
       workspaceId: ctx.workspaceId,
       knowledgeBaseIds,
       skills,
-      tools: grantedTools.map((t) => t.langchainTool),
+      tools: [...grantedTools.map((t) => t.langchainTool), ...extraConnectorTools],
       approvalRequiredTools,
       checkpointer: mongoCheckpointSaver,
       onApprovalInterrupt: async ({ toolName, args }) => {
@@ -612,6 +762,7 @@ export class AgentRuntimeService {
       compiledGraph,
       maxIterations: version.maxIterations,
       timeoutMs: version.timeoutMs,
+      toolMetaMap: connectorResolved.toolMetaMap,
     };
   }
 
@@ -629,6 +780,7 @@ export class AgentRuntimeService {
       promptForPersistence?: string;
       userMessageAlreadyPersisted: boolean;
       initialSteps?: IChatStep[];
+      toolMetaMap?: Map<string, ToolDisplayMeta>;
     },
     callbacks: RuntimeStreamCallbacks,
     signal?: AbortSignal
@@ -660,6 +812,12 @@ export class AgentRuntimeService {
       runId: params.runId,
     };
 
+    const timeoutController = new AbortController();
+    const timeoutHandle = setTimeout(() => timeoutController.abort(), params.timeoutMs);
+    const combinedSignal = signal
+      ? AbortSignal.any([signal, timeoutController.signal])
+      : timeoutController.signal;
+
     try {
       const maxStreamAttempts = 2;
       for (let attempt = 0; attempt < maxStreamAttempts; attempt++) {
@@ -668,11 +826,14 @@ export class AgentRuntimeService {
             version: 'v2',
             configurable,
             recursionLimit: params.maxIterations * 2 + 4,
-            signal,
+            signal: combinedSignal,
           });
 
           for await (const event of eventStream) {
             if (signal?.aborted) return;
+            if (timeoutController.signal.aborted) {
+              throw new Error(`Agent execution timed out after ${params.timeoutMs}ms`);
+            }
 
             if (
               event.event === 'on_chat_model_stream' &&
@@ -700,7 +861,7 @@ export class AgentRuntimeService {
               }
             } else if (event.event === 'on_tool_start') {
               const toolName = event.name || 'tool';
-              const meta = this.getToolMeta(toolName);
+              const meta = this.getToolMeta(toolName, params.toolMetaMap);
               extractedToolCalls.push({
                 name: toolName,
                 taskName: meta.taskName,
@@ -719,7 +880,7 @@ export class AgentRuntimeService {
               callbacks.onToolStart?.({ tool: toolName, taskName: meta.taskName, input: event.data?.input });
             } else if (event.event === 'on_tool_end') {
               const toolName = event.name || 'tool';
-              const meta = this.getToolMeta(toolName);
+              const meta = this.getToolMeta(toolName, params.toolMetaMap);
               const toolOutput = event.data?.output;
               const matching =
                 [...extractedToolCalls].reverse().find((tc) => tc.name === toolName && !tc.output) ||
@@ -754,7 +915,7 @@ export class AgentRuntimeService {
             streamMsg.includes('Failed to parse stream') ||
             streamMsg.includes('Error parsing JSON response');
 
-          if (!isTransientStreamParseError || signal?.aborted) {
+          if (!isTransientStreamParseError || signal?.aborted || timeoutController.signal.aborted) {
             throw streamErr;
           }
 
@@ -782,13 +943,17 @@ export class AgentRuntimeService {
           const fallbackResult = await fallbackGraph.invoke(params.graphInput, {
             configurable,
             recursionLimit: params.maxIterations * 2 + 4,
-            signal,
+            signal: combinedSignal,
           });
 
           const resultMessages: BaseMessage[] = Array.isArray(fallbackResult?.messages)
             ? fallbackResult.messages
             : [];
-          const fallbackExtracted = this.extractFromMessages(resultMessages, seenUrls);
+          const fallbackExtracted = this.extractFromMessages(
+            resultMessages,
+            seenUrls,
+            params.toolMetaMap
+          );
           extractedToolCalls.push(...fallbackExtracted.toolCalls);
           extractedCitations.push(...fallbackExtracted.citations);
           extractedSteps.push(...fallbackExtracted.steps);
@@ -897,20 +1062,27 @@ export class AgentRuntimeService {
         });
       }
     } catch (err: any) {
-      if (signal?.aborted || err?.name === 'AbortError') return;
-      await this.recordEvent(params.runId, ctx.workspaceId, ++seq, 'ERROR', { message: err.message });
+      if (signal?.aborted) return;
+      const effectiveErr =
+        timeoutController.signal.aborted && !signal?.aborted
+          ? new Error(`Agent execution timed out after ${params.timeoutMs}ms`)
+          : err;
+      if (effectiveErr?.name === 'AbortError') return;
+      await this.recordEvent(params.runId, ctx.workspaceId, ++seq, 'ERROR', { message: effectiveErr.message });
       await AgentRun.updateOne(
         { runId: params.runId },
         {
           $set: {
             status: 'FAILED',
-            error: err.message,
+            error: effectiveErr.message,
             durationMs: Date.now() - startTime,
             completedAt: new Date(),
           },
         }
       );
-      callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
+      callbacks.onError?.(effectiveErr instanceof Error ? effectiveErr : new Error(String(effectiveErr)));
+    } finally {
+      clearTimeout(timeoutHandle);
     }
   }
 
@@ -987,13 +1159,16 @@ export class AgentRuntimeService {
       startedAt: new Date(),
     });
 
-    const { compiledGraph, maxIterations, timeoutMs } = await this.compileForAgentOrDefault(ctx, {
-      agentId,
-      versionId,
-      runId,
-      chatId,
-      streaming: true,
-    });
+    const { compiledGraph, maxIterations, timeoutMs, toolMetaMap } =
+      await this.compileForAgentOrDefault(ctx, {
+        agentId,
+        versionId,
+        runId,
+        chatId,
+        streaming: true,
+        timezone: input.timezone,
+        userTime: input.userTime,
+      });
 
     // Avoid duplicating history when a LangGraph checkpoint already exists for this thread;
     // only hydrate via contextWindowService when no checkpoint exists yet.
@@ -1040,6 +1215,7 @@ export class AgentRuntimeService {
         promptForPersistence: resolvedPrompt,
         userMessageAlreadyPersisted,
         initialSteps,
+        toolMetaMap,
       },
       callbacks,
       signal
@@ -1081,13 +1257,14 @@ export class AgentRuntimeService {
       taskName: resumeTaskName,
     });
 
-    const { compiledGraph, maxIterations, timeoutMs } = await this.compileForAgentOrDefault(ctx, {
-      agentId: thread?.agentId || null,
-      versionId: approval.agentVersionId,
-      runId: approval.runId,
-      chatId: approval.conversationId,
-      streaming: true,
-    });
+    const { compiledGraph, maxIterations, timeoutMs, toolMetaMap } =
+      await this.compileForAgentOrDefault(ctx, {
+        agentId: thread?.agentId || null,
+        versionId: approval.agentVersionId,
+        runId: approval.runId,
+        chatId: approval.conversationId,
+        streaming: true,
+      });
 
     await AgentRun.updateOne({ runId: approval.runId }, { $set: { status: 'RUNNING' } });
 
@@ -1102,6 +1279,7 @@ export class AgentRuntimeService {
         timeoutMs,
         userMessageAlreadyPersisted: true,
         initialSteps,
+        toolMetaMap,
       },
       callbacks,
       signal

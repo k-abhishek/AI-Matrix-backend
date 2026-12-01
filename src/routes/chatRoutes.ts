@@ -1,4 +1,4 @@
-import { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
+import { FastifyPluginAsync, FastifyReply } from "fastify";
 import chatService from "../modules/chat/chat.service";
 import agentRuntimeService, {
   RuntimeStreamCallbacks,
@@ -16,6 +16,8 @@ interface StreamChatBody {
   chatId?: string;
   agentId?: string;
   versionId?: string;
+  timezone?: string;
+  userTime?: string;
 }
 
 interface ApproveToolBody {
@@ -29,9 +31,10 @@ interface ChatIdParams {
 }
 
 function createSseBridge(
-  req: FastifyRequest,
   reply: FastifyReply
 ): { callbacks: RuntimeStreamCallbacks; signal: AbortSignal } {
+  reply.hijack();
+
   const corsHeaders = reply.getHeaders();
   for (const [key, value] of Object.entries(corsHeaders)) {
     if (value !== undefined) {
@@ -47,7 +50,7 @@ function createSseBridge(
   });
 
   const abortController = new AbortController();
-  req.raw.on("close", () => {
+  reply.raw.on("close", () => {
     if (!reply.raw.writableEnded) {
       abortController.abort();
     }
@@ -173,30 +176,46 @@ const chatRoutes: FastifyPluginAsync = async (fastify) => {
             chatId: { type: "string" },
             agentId: { type: "string" },
             versionId: { type: "string" },
+            timezone: { type: "string" },
+            userTime: { type: "string" },
           },
         },
       },
     },
     async (req, reply) => {
-      const { prompt, chatId, agentId, versionId } = req.body || {};
+      const { prompt, chatId, agentId, versionId, timezone, userTime } = req.body || {};
       if ((!prompt || prompt.trim() === "") && (!chatId || chatId.trim() === "")) {
         return reply
           .status(400)
           .send({ success: false, error: "Either prompt or chatId is required" });
       }
 
+      const headerTz = typeof req.headers["x-timezone"] === "string" ? req.headers["x-timezone"] : undefined;
+      const headerTime = typeof req.headers["x-user-time"] === "string" ? req.headers["x-user-time"] : undefined;
+
       const ctx = getWorkspaceContext(req);
-      const { callbacks, signal } = createSseBridge(req, reply);
+      const { callbacks, signal } = createSseBridge(reply);
 
       try {
         await agentRuntimeService.streamExecution(
           ctx,
-          { prompt, chatId, agentId, versionId },
+          {
+            prompt,
+            chatId,
+            agentId,
+            versionId,
+            timezone: timezone || headerTz,
+            userTime: userTime || headerTime,
+          },
           callbacks,
           signal
         );
       } catch (err: any) {
         callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
+      } finally {
+        if (!reply.raw.writableEnded) {
+          reply.raw.end();
+        }
       }
     }
   );
@@ -347,7 +366,7 @@ const chatRoutes: FastifyPluginAsync = async (fastify) => {
       }
 
       const ctx = getWorkspaceContext(req);
-      const { callbacks, signal } = createSseBridge(req, reply);
+      const { callbacks, signal } = createSseBridge(reply);
 
       try {
         await agentRuntimeService.resumeApprovalStream(
@@ -359,6 +378,10 @@ const chatRoutes: FastifyPluginAsync = async (fastify) => {
         );
       } catch (err: any) {
         callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
+      } finally {
+        if (!reply.raw.writableEnded) {
+          reply.raw.end();
+        }
       }
     }
   );

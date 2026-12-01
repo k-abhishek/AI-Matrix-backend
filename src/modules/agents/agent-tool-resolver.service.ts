@@ -46,6 +46,9 @@ export interface ResolveToolsOptions {
   userId?: string;
   orgRole?: string;
   connectionIds?: string[];
+  approvalConfirmed?: boolean;
+  timezone?: string;
+  userTime?: string;
   onApprovalRequired?: (payload: ApprovalRequiredEvent) => void;
 }
 
@@ -53,6 +56,7 @@ export interface ResolvedAgentToolsResult {
   tools: any[];
   toolMetaMap: Map<string, ToolDisplayMeta>;
   activeConnections: ActiveConnectionSummary[];
+  approvalRequiredToolNames: Set<string>;
 }
 
 function humanizeToolName(rawName: string): string {
@@ -94,7 +98,17 @@ export class AgentToolResolverService {
    * and returns LangChain tools alongside UI display metadata (taskName & statusPhase).
    */
   async resolveToolsWithMeta(options: ResolveToolsOptions): Promise<ResolvedAgentToolsResult> {
-    const { agentId, workspaceId, userId, orgRole, connectionIds, onApprovalRequired } = options;
+    const {
+      agentId,
+      workspaceId,
+      userId,
+      orgRole,
+      connectionIds,
+      approvalConfirmed,
+      timezone,
+      userTime,
+      onApprovalRequired,
+    } = options;
     const connectionFilter =
       connectionIds && connectionIds.length > 0 ? { in: connectionIds } : undefined;
 
@@ -163,6 +177,7 @@ export class AgentToolResolverService {
     const dynamicTools: any[] = [];
     const toolMetaMap = new Map<string, ToolDisplayMeta>();
     const activeConnections: ActiveConnectionSummary[] = [];
+    const approvalRequiredToolNames = new Set<string>();
 
     for (const binding of resolvedBindings) {
       const { connection } = binding;
@@ -210,6 +225,9 @@ export class AgentToolResolverService {
                 userId,
                 orgRole,
                 agentId,
+                approvalConfirmed,
+                timezone,
+                userTime,
               });
 
               if (result.requiresApproval && result.approvalToken) {
@@ -269,6 +287,9 @@ export class AgentToolResolverService {
           t.description || `Execute ${t.displayName || t.name} on ${connection.name}`,
           t.inputSchema as Record<string, any>
         );
+        if (t.requiresApproval) {
+          approvalRequiredToolNames.add(synthesizedTool.name);
+        }
         dynamicTools.push(synthesizedTool);
       }
 
@@ -307,7 +328,7 @@ export class AgentToolResolverService {
       }
     }
 
-    return { tools: dynamicTools, toolMetaMap, activeConnections };
+    return { tools: dynamicTools, toolMetaMap, activeConnections, approvalRequiredToolNames };
   }
 }
 

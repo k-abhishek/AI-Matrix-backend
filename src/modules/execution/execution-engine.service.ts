@@ -19,6 +19,8 @@ export interface UnifiedExecutionRequest {
   agentId?: string;
   approvalConfirmed?: boolean;
   timeoutMs?: number;
+  timezone?: string;
+  userTime?: string;
 }
 
 export interface UnifiedExecutionResponse {
@@ -144,6 +146,8 @@ export class ExecutionEngineService {
             baseUrl: connection.baseUrl,
             config: connection.config as any,
             timeoutMs: request.timeoutMs,
+            timezone: request.timezone,
+            userTime: request.userTime,
           });
           executionResult = {
             success: res.success,

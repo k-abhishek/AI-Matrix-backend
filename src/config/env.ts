@@ -81,6 +81,7 @@ const envSchema = z.object({
   ANTHROPIC_API_KEY: z.string().optional().or(z.literal('')),
   OLLAMA_URL: z.string().optional().default(''),
   OLLAMA_MODEL: z.string().optional().default(''),
+  OLLAMA_NUM_CTX: z.coerce.number().int().positive().default(32768),
   AGENT_MODEL: z.string().default(process.env.GEMINI_MODEL || process.env.GROQ_MODEL || 'gemini-3.5-flash-lite'),
 
   // Crawler

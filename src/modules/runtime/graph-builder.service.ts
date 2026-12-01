@@ -175,6 +175,7 @@ export class GraphBuilderService {
                 messages: [
                   new ToolMessage({
                     tool_call_id: tc.id || 'unknown',
+                    name: tc.name,
                     content: `Permission denied: tool '${tc.name}' is not granted to this agent.`,
                   }),
                 ],
@@ -202,6 +203,7 @@ export class GraphBuilderService {
                   messages: [
                     new ToolMessage({
                       tool_call_id: tc.id || 'unknown',
+                      name: tc.name,
                       content: `Tool '${tc.name}' execution was rejected by the user.`,
                     }),
                   ],
@@ -225,6 +227,7 @@ export class GraphBuilderService {
             toolMessages.push(
               new ToolMessage({
                 tool_call_id: tc.id || 'unknown',
+                name: tc.name,
                 content: `Tool '${tc.name}' not found.`,
               })
             );
@@ -255,6 +258,7 @@ export class GraphBuilderService {
             toolMessages.push(
               new ToolMessage({
                 tool_call_id: tc.id || 'unknown',
+                name: tc.name,
                 content,
               })
             );
@@ -262,6 +266,7 @@ export class GraphBuilderService {
             toolMessages.push(
               new ToolMessage({
                 tool_call_id: tc.id || 'unknown',
+                name: tc.name,
                 content: `Tool error: ${err.message}`,
               })
             );

@@ -135,4 +135,45 @@ describe('Aligned /api/chat, SSE Streaming & HITL Resumption', () => {
       expect.any(Object)
     );
   });
+
+  it('POST /api/chat/stream keeps AbortSignal un-aborted after POST body is read over real HTTP', async () => {
+    let observedAbortedBeforeAsyncWork = true;
+    let observedAbortedAfterAsyncWork = true;
+
+    vi.spyOn(agentRuntimeService, 'streamExecution').mockImplementation(
+      async (_ctx, _input, callbacks, signal) => {
+        observedAbortedBeforeAsyncWork = Boolean(signal?.aborted);
+        callbacks.onStatus?.({ status: 'Solving', taskName: 'Planning response' });
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        observedAbortedAfterAsyncWork = Boolean(signal?.aborted);
+        callbacks.onToken?.('Streamed OK');
+        callbacks.onDone?.({
+          chatId: 'chat-http-1',
+          message: 'Streamed OK',
+          toolCalls: [],
+          citations: [],
+        });
+      }
+    );
+
+    const address = await app.listen({ port: 0, host: '127.0.0.1' });
+    const res = await fetch(`${address}/api/chat/stream`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-test-bypass': 'true',
+        'x-test-user-id': 'user-1',
+        'x-test-org-id': 'workspace-xyz',
+      },
+      body: JSON.stringify({ prompt: 'Hello' }),
+    });
+
+    const body = await res.text();
+    expect(res.status).toBe(200);
+    expect(observedAbortedBeforeAsyncWork).toBe(false);
+    expect(observedAbortedAfterAsyncWork).toBe(false);
+    expect(body).toContain('event: status');
+    expect(body).toContain('event: token');
+    expect(body).toContain('event: done');
+  });
 });

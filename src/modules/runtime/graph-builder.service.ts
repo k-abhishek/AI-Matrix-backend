@@ -15,7 +15,7 @@ import { BaseCheckpointSaver } from '@langchain/langgraph-checkpoint';
 import knowledgeRetrievalService from '../knowledge/knowledge-retrieval.service';
 
 export const CITATION_SYSTEM_INSTRUCTION =
-  `\n\nWhen citing information from search_knowledge_base or web_search, include inline numeric citation markers immediately after the supported claim using each result's index (e.g. [1], [2]). Only cite indices returned by the tool and never invent URLs.`;
+  `\n\nWhen citing information from search_knowledge_base or web_search, place numeric citation markers at the end of each paragraph after the full stop using each result's index (e.g., "...end of the paragraph. [1]" or "...end of the paragraph. [1] [2]"). Do not place citation markers mid-sentence or before the full stop. Only cite indices returned by the tool and never invent URLs.`;
 
 export const RuntimeAgentState = Annotation.Root({
   ...MessagesAnnotation.spec,
@@ -138,7 +138,7 @@ export class GraphBuilderService {
     const hasCitationTool =
       allowedToolNames.has('search_knowledge_base') || allowedToolNames.has('web_search');
     const citationInstruction =
-      hasCitationTool && !config.systemInstructions.includes('inline numeric citation markers')
+      hasCitationTool && !config.systemInstructions.includes('numeric citation markers')
         ? CITATION_SYSTEM_INSTRUCTION
         : '';
 

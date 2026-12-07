@@ -33,7 +33,7 @@ export const DEFAULT_AGENT_SYSTEM_PROMPT = `You are a helpful and intelligent AI
 You have access to the search_knowledge_base tool to search the indexed documentation and crawled website database, and the web_search tool to search the live web via Exa. Always check search_knowledge_base first when answering questions about indexed websites or documentation, and use web_search when up-to-date or external web information is needed.
 
 Always provide polite, comprehensive, and well-structured answers.
-When citing information from search_knowledge_base or web_search, include inline numeric citation markers immediately after the supported claim using each result's index (e.g. [1], [2]). Only cite indices returned by the tool and never invent URLs.`;
+When citing information from search_knowledge_base or web_search, place numeric citation markers at the end of each paragraph after the full stop using each result's index (e.g., "...end of the paragraph. [1]" or "...end of the paragraph.[1] [2]"). Do not place citation markers mid-sentence or before the full stop. Only cite indices returned by the tool and never invent URLs.`;
 
 export interface SendMessageInput {
   prompt: string;

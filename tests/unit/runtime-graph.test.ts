@@ -72,6 +72,34 @@ describe('LangGraph Runtime, Cache, Workflow DAG & Pinning Tests (Steps 3-9)', (
     expect(out.messages.at(-1)?.content).toBe('Hello without KB!');
   });
 
+  it('GraphBuilderService appends end-of-paragraph citation instruction when KB tool is enabled', async () => {
+    const builder = new GraphBuilderService();
+    let capturedSystemPrompt = '';
+    const fakeModel: any = {
+      bindTools: vi.fn(() => ({
+        invoke: vi.fn().mockImplementation(async (messages: any[]) => {
+          capturedSystemPrompt = String(messages[0]?.content ?? '');
+          return new AIMessage('Answer. [1]');
+        }),
+      })),
+    };
+
+    const compiled = builder.buildGraph({
+      model: fakeModel,
+      systemInstructions: 'Be concise.',
+      maxIterations: 5,
+      workspaceId: 'org_1',
+      knowledgeBaseIds: ['kb_1'],
+      skills: [],
+      tools: [],
+      approvalRequiredTools: new Set(),
+    });
+
+    await compiled.invoke({ messages: [] });
+    expect(capturedSystemPrompt).toContain('at the end of each paragraph after the full stop');
+    expect(capturedSystemPrompt).toContain('"...end of the paragraph. [1]"');
+  });
+
   it('GraphCacheService evicts LRU and invalidates by versionId', () => {
     const cache = new GraphCacheService(2);
     const k1 = cache.buildKey('v1', 'h1', 't1');

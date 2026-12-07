@@ -25,6 +25,8 @@ vi.mock('../../src/modules/chat/chat.repository', () => ({
     findByChatId: vi.fn(),
     createThread: vi.fn(),
     appendMessages: vi.fn(),
+    upsertPendingApprovalMessage: vi.fn(),
+    updateApprovalMessage: vi.fn(),
   },
 }));
 
@@ -290,5 +292,228 @@ describe('LangGraph Runtime, Cache, Workflow DAG & Pinning Tests (Steps 3-9)', (
     expect(tuple?.checkpoint.id).toBe('cp-1');
     expect(tuple?.metadata).toEqual({ source: 'loop', step: 1 });
     expect(tuple?.pendingWrites).toEqual([['task-1', 'messages', { ok: true }]]);
+  });
+
+  it('AgentRuntimeService emits ApprovalRequired status and onApprovalRequired when getState has pending interrupt', async () => {
+    const runtime = new AgentRuntimeService();
+    vi.spyOn(AgentRun, 'create').mockResolvedValue({} as any);
+    vi.spyOn(AgentRun, 'updateOne').mockResolvedValue({} as any);
+    vi.spyOn(AgentExecutionEvent, 'create').mockResolvedValue({} as any);
+    vi.spyOn(mongoCheckpointSaver, 'getTuple').mockResolvedValue(undefined);
+    vi.mocked(chatRepository.findByChatId).mockResolvedValue(null);
+    vi.mocked(chatRepository.createThread).mockResolvedValue({} as any);
+
+    const fakeCompiledGraph = {
+      streamEvents: vi.fn(async function* () {
+        yield { event: 'on_chain_start', name: 'LangGraph', data: {} };
+      }),
+      getState: vi.fn().mockResolvedValue({
+        tasks: [
+          {
+            interrupts: [
+              {
+                value: {
+                  approvalId: 'appr-123',
+                  toolName: 'gmail_send_email',
+                  args: { to: 'user@example.com' },
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    };
+
+    vi.spyOn(runtime as any, 'compileForAgentOrDefault').mockResolvedValue({
+      compiledGraph: fakeCompiledGraph,
+      maxIterations: 15,
+      timeoutMs: 60000,
+    });
+
+    const statuses: string[] = [];
+    let approvalPayload: any = null;
+    let donePayload: any = null;
+
+    await runtime.streamExecution(
+      { workspaceId: 'org_1', userId: 'user_1', isOrganization: true },
+      { chatId: 'chat-appr-1', prompt: 'send email' },
+      {
+        onStatus: (d) => statuses.push(d.status),
+        onApprovalRequired: (d) => {
+          approvalPayload = d;
+        },
+        onDone: (d) => {
+          donePayload = d;
+        },
+      }
+    );
+
+    expect(statuses).toContain('ApprovalRequired');
+    expect(approvalPayload).toEqual({
+      approvalId: 'appr-123',
+      approvalToken: 'appr-123',
+      toolName: 'gmail_send_email',
+      parameters: { to: 'user@example.com' },
+      message: "Action 'gmail_send_email' requires human approval before execution.",
+    });
+    expect(donePayload).toBeNull();
+    expect(chatRepository.upsertPendingApprovalMessage).toHaveBeenCalledWith(
+      'chat-appr-1',
+      expect.objectContaining({
+        userPromptToAppend: 'send email',
+        approval: expect.objectContaining({
+          approvalId: 'appr-123',
+          status: 'PENDING',
+          toolName: 'gmail_send_email',
+          parameters: { to: 'user@example.com' },
+        }),
+      })
+    );
+  });
+
+  it('AgentRuntimeService emits onApprovalRequired from on_chain_stream __interrupt__ if getState fails', async () => {
+    const runtime = new AgentRuntimeService();
+    vi.spyOn(AgentRun, 'create').mockResolvedValue({} as any);
+    vi.spyOn(AgentRun, 'updateOne').mockResolvedValue({} as any);
+    vi.spyOn(AgentExecutionEvent, 'create').mockResolvedValue({} as any);
+    vi.spyOn(mongoCheckpointSaver, 'getTuple').mockResolvedValue(undefined);
+    vi.mocked(chatRepository.findByChatId).mockResolvedValue(null);
+    vi.mocked(chatRepository.createThread).mockResolvedValue({} as any);
+
+    const fakeCompiledGraph = {
+      streamEvents: vi.fn(async function* () {
+        yield {
+          event: 'on_chain_stream',
+          name: 'LangGraph',
+          data: {
+            chunk: {
+              __interrupt__: [
+                {
+                  value: {
+                    approvalId: 'appr-stream-456',
+                    toolName: 'jira_create_issue',
+                    args: { summary: 'Bug' },
+                  },
+                },
+              ],
+            },
+          },
+        };
+      }),
+      getState: vi.fn().mockRejectedValue(new Error('checkpoint read failed')),
+    };
+
+    vi.spyOn(runtime as any, 'compileForAgentOrDefault').mockResolvedValue({
+      compiledGraph: fakeCompiledGraph,
+      maxIterations: 15,
+      timeoutMs: 60000,
+    });
+
+    const statuses: string[] = [];
+    let approvalPayload: any = null;
+    let donePayload: any = null;
+
+    await runtime.streamExecution(
+      { workspaceId: 'org_1', userId: 'user_1', isOrganization: true },
+      { chatId: 'chat-appr-2', prompt: 'create jira issue' },
+      {
+        onStatus: (d) => statuses.push(d.status),
+        onApprovalRequired: (d) => {
+          approvalPayload = d;
+        },
+        onDone: (d) => {
+          donePayload = d;
+        },
+      }
+    );
+
+    expect(statuses).toContain('ApprovalRequired');
+    expect(approvalPayload).toEqual({
+      approvalId: 'appr-stream-456',
+      approvalToken: 'appr-stream-456',
+      toolName: 'jira_create_issue',
+      parameters: { summary: 'Bug' },
+      message: "Action 'jira_create_issue' requires human approval before execution.",
+    });
+    expect(donePayload).toBeNull();
+    expect(chatRepository.upsertPendingApprovalMessage).toHaveBeenCalledWith(
+      'chat-appr-2',
+      expect.objectContaining({
+        userPromptToAppend: 'create jira issue',
+        approval: expect.objectContaining({
+          approvalId: 'appr-stream-456',
+          status: 'PENDING',
+          toolName: 'jira_create_issue',
+          parameters: { summary: 'Bug' },
+        }),
+      })
+    );
+  });
+
+  it('AgentRuntimeService.resumeApprovalStream passes resumedApproval so replay does not recreate pending approval', async () => {
+    const runtime = new AgentRuntimeService();
+    vi.spyOn(AgentRun, 'findOne').mockReturnValue({ lean: async () => ({ pendingSteps: [] }) } as any);
+    vi.spyOn(AgentRun, 'updateOne').mockResolvedValue({} as any);
+    vi.spyOn(AgentExecutionEvent, 'create').mockResolvedValue({} as any);
+    vi.mocked(chatRepository.findByChatId).mockResolvedValue({ chatId: 'chat-res-1', agentId: null } as any);
+    vi.mocked(chatRepository.appendMessages).mockResolvedValue({} as any);
+    vi.mocked(chatRepository.updateApprovalMessage).mockResolvedValue({ chatId: 'chat-res-1' } as any);
+
+    vi.spyOn(runtime, 'resolveApproval').mockResolvedValue({
+      approval: {
+        id: 'appr-existing-1',
+        runId: 'run-1',
+        conversationId: 'chat-res-1',
+        agentVersionId: null,
+        toolName: 'gmail_send_email',
+      } as any,
+      resumeCommand: { resume: { approved: true } } as any,
+    });
+
+    const compileSpy = vi.spyOn(runtime as any, 'compileForAgentOrDefault').mockResolvedValue({
+      compiledGraph: {
+        streamEvents: vi.fn(async function* () {
+          yield { event: 'on_chat_model_stream', data: { chunk: { content: 'Email sent!' } } };
+        }),
+        getState: vi.fn().mockResolvedValue({ tasks: [] }),
+      },
+      maxIterations: 15,
+      timeoutMs: 60000,
+    });
+
+    let donePayload: any = null;
+    await runtime.resumeApprovalStream(
+      { workspaceId: 'org_1', userId: 'user_1', isOrganization: true },
+      'appr-existing-1',
+      { action: 'APPROVE' },
+      {
+        onDone: (d) => {
+          donePayload = d;
+        },
+      }
+    );
+
+    expect(compileSpy).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        resumedApproval: { id: 'appr-existing-1', toolName: 'gmail_send_email' },
+      })
+    );
+    expect(chatRepository.updateApprovalMessage).toHaveBeenCalledWith(
+      'chat-res-1',
+      'appr-existing-1',
+      expect.objectContaining({
+        approvalStatus: 'APPROVED',
+        resolvedAt: expect.any(Date),
+      })
+    );
+    expect(chatRepository.updateApprovalMessage).toHaveBeenCalledWith(
+      'chat-res-1',
+      'appr-existing-1',
+      expect.objectContaining({
+        content: 'Email sent!',
+      })
+    );
+    expect(donePayload).toEqual(expect.objectContaining({ chatId: 'chat-res-1', message: 'Email sent!' }));
   });
 });

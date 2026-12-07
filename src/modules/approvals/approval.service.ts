@@ -10,7 +10,7 @@ export interface CreateApprovalInput {
   workspaceId: string;
   runId: string;
   conversationId: string;
-  agentVersionId: string;
+  agentVersionId?: string | null;
   userId: string;
   toolName: string;
   connectionId?: string | null;
@@ -77,7 +77,7 @@ export class ApprovalService {
         workspaceId: input.workspaceId,
         runId: input.runId,
         conversationId: input.conversationId,
-        agentVersionId: input.agentVersionId,
+        agentVersionId: input.agentVersionId || null,
         userId: input.userId,
         toolName: input.toolName,
         connectionId: input.connectionId || null,

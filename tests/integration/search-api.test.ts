@@ -1,8 +1,10 @@
-import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import { FastifyInstance } from 'fastify';
-import buildApp from '../../src/app';
-import qdrantService from '../../src/services/qdrant.service';
 import { Document } from '@langchain/core/documents';
+import buildApp from '../../src/app';
+import prisma from '../../src/lib/prisma';
+import qdrantService from '../../src/services/qdrant.service';
+import webSearchService from '../../src/services/webSearch.service';
 
 describe('Fastify Search API Endpoints', () => {
   let app: FastifyInstance;
@@ -14,6 +16,10 @@ describe('Fastify Search API Endpoints', () => {
 
   afterAll(async () => {
     await app.close();
+  });
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
   });
 
   it('POST /api/search rejects empty query with 400 Bad Request', async () => {
@@ -50,7 +56,7 @@ describe('Fastify Search API Endpoints', () => {
     expect(json.success).toBe(false);
   });
 
-  it('POST /api/search successfully executes search and filters out matches below 0.5', async () => {
+  it('POST /api/search enforces KB isolation, filters out matches below 0.5, and returns priority-ordered results with metadata', async () => {
     const dummyDocs: [Document, number][] = [
       [
         new Document({
@@ -73,11 +79,34 @@ describe('Fastify Search API Endpoints', () => {
             title: 'Irrelevant',
           },
         }),
-        0.31, // Lower than default threshold (0.5), should be filtered out
+        0.31,
       ],
     ];
 
+    vi.spyOn(prisma.knowledgeBase, 'findMany').mockResolvedValue([
+      {
+        id: 'kb-test-1',
+        scope: 'WORKSPACE',
+        workspaceId: 'test_user_id',
+        qdrantCollection: 'kb_test',
+        status: 'ACTIVE',
+      } as any,
+    ]);
+    vi.spyOn(prisma.crawler, 'findMany').mockResolvedValue([]);
+    vi.spyOn(prisma.connectorConnection, 'findMany').mockResolvedValue([]);
     vi.spyOn(qdrantService, 'similaritySearchWithScoreAcrossCollections').mockResolvedValue(dummyDocs);
+    vi.spyOn(webSearchService, 'search').mockResolvedValue({
+      results: [
+        {
+          id: 'https://fastify.dev/web',
+          title: 'Fastify Web Result',
+          url: 'https://fastify.dev/web',
+          content: 'Live web result for Fastify',
+          score: 0.91,
+          icon: 'https://fastify.dev/favicon.ico',
+        },
+      ],
+    });
 
     const response = await app.inject({
       method: 'POST',
@@ -96,12 +125,33 @@ describe('Fastify Search API Endpoints', () => {
     const json = response.json();
     expect(json.success).toBe(true);
     expect(json.data.query).toBe('fastify plugins');
-    // point-low-score (0.31) filtered out
-    expect(json.data.total).toBe(1);
-    expect(json.data.results).toHaveLength(1);
+    // 1 company result (point-low-score filtered out) + 1 web result
+    expect(json.data.total).toBe(2);
+    expect(json.data.totalPages).toBe(1);
+    expect(json.data.hasNextPage).toBeUndefined();
+    expect(json.data.hasPrevPage).toBeUndefined();
+    expect(json.data.results).toHaveLength(2);
+
+    // Priority 1: company
     expect(json.data.results[0].id).toBe('point-abc-123');
+    expect(json.data.results[0].source).toBe('company');
+    expect(json.data.results[0].priority).toBe(1);
     expect(json.data.results[0].score).toBe(0.895);
     expect(json.data.results[0].content).toBe('Fastify documentation on plugins');
     expect(json.data.results[0].metadata.title).toBe('Plugins Guide');
+
+    // Priority 3: web
+    expect(json.data.results[1].source).toBe('web');
+    expect(json.data.results[1].priority).toBe(3);
+    expect(json.data.results[1].metadata.icon).toBe('https://fastify.dev/favicon.ico');
+
+    // Response metadata
+    expect(json.data.metadata.sourceCounts).toEqual({
+      company: 1,
+      connector: 0,
+      web: 1,
+    });
+    expect(json.data.metadata.sourcesQueried).toEqual(['company', 'connector', 'web']);
+    expect(typeof json.data.metadata.tookMs).toBe('number');
   });
 });

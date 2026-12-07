@@ -502,7 +502,7 @@ model AgentApproval {
   workspaceId         String
   runId               String
   conversationId      String
-  agentVersionId      String
+  agentVersionId      String?
   userId              String
   toolName            String
   connectionId        String?
@@ -521,7 +521,7 @@ model AgentApproval {
   createdAt           DateTime            @default(now())
   updatedAt           DateTime            @updatedAt
 
-  agentVersion        AgentVersion        @relation(fields: [agentVersionId], references: [id], onDelete: Cascade)
+  agentVersion        AgentVersion?       @relation(fields: [agentVersionId], references: [id], onDelete: Cascade)
 
   @@index([workspaceId, status])
   @@index([runId])

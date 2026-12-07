@@ -28,12 +28,30 @@ export interface IToolCall {
   toolCallId?: string;
 }
 
+export type ChatApprovalStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'EDIT_APPROVE' | 'EXPIRED';
+
+export interface IChatApproval {
+  approvalId: string;
+  approvalToken?: string;
+  status: ChatApprovalStatus;
+  toolName: string;
+  taskName?: string;
+  connectionId?: string;
+  connectionName?: string;
+  connectorKey?: string;
+  parameters?: Record<string, any>;
+  editedParameters?: Record<string, any>;
+  message?: string;
+  resolvedAt?: Date;
+}
+
 export interface IChatMessage {
   role: 'user' | 'assistant' | 'tool' | 'system';
   content: string;
   toolCalls?: IToolCall[];
   citations?: IChatCitation[];
   steps?: IChatStep[];
+  approval?: IChatApproval;
   createdAt: Date;
 }
 
@@ -99,6 +117,28 @@ const ToolCallSchema = new Schema<IToolCall>(
   { _id: false }
 );
 
+const ChatApprovalSchema = new Schema<IChatApproval>(
+  {
+    approvalId: { type: String, required: true },
+    approvalToken: { type: String },
+    status: {
+      type: String,
+      enum: ['PENDING', 'APPROVED', 'REJECTED', 'EDIT_APPROVE', 'EXPIRED'],
+      required: true,
+    },
+    toolName: { type: String, required: true },
+    taskName: { type: String },
+    connectionId: { type: String },
+    connectionName: { type: String },
+    connectorKey: { type: String },
+    parameters: { type: Schema.Types.Mixed },
+    editedParameters: { type: Schema.Types.Mixed },
+    message: { type: String },
+    resolvedAt: { type: Date },
+  },
+  { _id: false }
+);
+
 const ChatMessageSchema = new Schema<IChatMessage>(
   {
     role: {
@@ -120,6 +160,10 @@ const ChatMessageSchema = new Schema<IChatMessage>(
     },
     steps: {
       type: [ChatStepSchema],
+      default: undefined,
+    },
+    approval: {
+      type: ChatApprovalSchema,
       default: undefined,
     },
     createdAt: {

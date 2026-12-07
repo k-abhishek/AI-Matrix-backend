@@ -324,6 +324,12 @@ export class AgentToolResolverService {
             },
           }
         );
+        const approvalDisabled =
+          defKey === 'gmail' &&
+          (connection.connectorDefinition?.defaultConfig as any)?.requiresApproval === false;
+        if (!approvalDisabled) {
+          approvalRequiredToolNames.add(gmailSendTool.name);
+        }
         dynamicTools.push(gmailSendTool);
       }
 

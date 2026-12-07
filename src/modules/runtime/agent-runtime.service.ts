@@ -22,6 +22,7 @@ import contextWindowService from '../../services/contextWindow.service';
 import { indianLegalResearchTool, vectorKnowledgeBaseTool, webSearchTool } from '../../tools';
 import agentToolResolverService, {
   ActiveConnectionSummary,
+  ApprovalRequiredEvent,
   ToolDisplayMeta,
   inferStatusPhase,
 } from '../agents/agent-tool-resolver.service';
@@ -515,7 +516,8 @@ export class AgentRuntimeService {
     agentId: string,
     approvalConfirmed: boolean,
     timezone?: string,
-    userTime?: string
+    userTime?: string,
+    onApprovalRequired?: (payload: ApprovalRequiredEvent) => void
   ) {
     try {
       return await agentToolResolverService.resolveToolsWithMeta({
@@ -526,6 +528,7 @@ export class AgentRuntimeService {
         approvalConfirmed,
         timezone,
         userTime,
+        onApprovalRequired,
       });
     } catch (err: any) {
       logger.warn(`[AgentRuntimeService] Could not resolve connector tools: ${err.message}`);
@@ -638,8 +641,11 @@ export class AgentRuntimeService {
       streaming: boolean;
       timezone?: string;
       userTime?: string;
+      onApprovalRequired?: RuntimeStreamCallbacks['onApprovalRequired'];
+      resumedApproval?: { id: string; toolName: string };
     }
   ) {
+    let pendingResumeApproval = params.resumedApproval;
     if (!params.agentId || !params.versionId) {
       const { model } = modelFactoryService.createModel({
         temperature: 0.7,
@@ -648,10 +654,19 @@ export class AgentRuntimeService {
       const connectorResolved = await this.resolveConnectorToolsSafe(
         ctx,
         'default-assistant',
-        false,
+        true,
         params.timezone,
         params.userTime
       );
+      const transientToolNames = new Set<string>(
+        [...connectorResolved.toolMetaMap.values()]
+          .filter((m) => m.transientDataOnly)
+          .map((m) => m.uniqueToolName)
+      );
+      const effectiveCheckpointer =
+        transientToolNames.size > 0
+          ? new SanitizingCheckpointSaver(mongoCheckpointSaver, transientToolNames)
+          : mongoCheckpointSaver;
       const baseSystemInstructions =
         'You are a helpful and intelligent AI assistant Matrix. Provide concise, accurate answers. For questions involving Indian law, statutes, constitutional rights, employment/labour disputes, corporate compliance, criminal/civil procedure, taxation, or legal remedies, invoke the indian_legal_research tool first, pass relevant facts (including state and incident date if mentioned), and present your final answer in clear, conversational Markdown with headings, bullet points, verified citations. Never output raw JSON or wrap your response in a ```json code block.';
       const compiledGraph = graphBuilderService.buildGraph({
@@ -672,8 +687,39 @@ export class AgentRuntimeService {
           webSearchTool,
           indianLegalResearchTool,
         ],
-        approvalRequiredTools: new Set(),
-        checkpointer: mongoCheckpointSaver,
+        approvalRequiredTools: connectorResolved.approvalRequiredToolNames,
+        checkpointer: effectiveCheckpointer,
+        onApprovalInterrupt: async ({ toolName, args }) => {
+          if (pendingResumeApproval && pendingResumeApproval.toolName === toolName) {
+            const reused = pendingResumeApproval;
+            pendingResumeApproval = undefined;
+            return reused.id;
+          }
+          const cMeta = connectorResolved.toolMetaMap.get(toolName);
+          const approval = await approvalService.createApproval({
+            workspaceId: ctx.workspaceId,
+            runId: params.runId,
+            conversationId: params.chatId,
+            agentVersionId: null,
+            userId: ctx.userId,
+            toolName,
+            connectionId: cMeta?.connectionId,
+            connectorKey: cMeta?.connectorKey,
+            parameters: args,
+            isTransientData: transientToolNames.has(toolName),
+          });
+          return approval.id;
+        },
+        onVerifyApproval: async ({ approvalId, toolName, args }) => {
+          const cMeta = connectorResolved.toolMetaMap.get(toolName);
+          return approvalService.verifyAndConsumeApproval({
+            approvalId,
+            workspaceId: ctx.workspaceId,
+            toolName,
+            actualParameters: args,
+            connectionId: cMeta?.connectionId,
+          });
+        },
       });
       return {
         compiledGraph,
@@ -799,6 +845,11 @@ export class AgentRuntimeService {
       approvalRequiredTools,
       checkpointer: effectiveCheckpointer,
       onApprovalInterrupt: async ({ toolName, args }) => {
+        if (pendingResumeApproval && pendingResumeApproval.toolName === toolName) {
+          const reused = pendingResumeApproval;
+          pendingResumeApproval = undefined;
+          return reused.id;
+        }
         const gMeta = grantedMetaMap.get(toolName);
         const cMeta = connectorResolved.toolMetaMap.get(toolName);
         const approval = await approvalService.createApproval({
@@ -851,6 +902,8 @@ export class AgentRuntimeService {
       userMessageAlreadyPersisted: boolean;
       initialSteps?: IChatStep[];
       toolMetaMap?: Map<string, ToolDisplayMeta>;
+      resumedApprovalId?: string;
+      wasToolApprovalEmitted?: () => boolean;
     },
     callbacks: RuntimeStreamCallbacks,
     signal?: AbortSignal
@@ -862,7 +915,62 @@ export class AgentRuntimeService {
     const seenUrls = new Set<string>();
     let fullAssistantContent = '';
     let hasEmittedComposing = false;
+    let streamedInterrupt: any = null;
+    let approvalEmitted = false;
     let seq = 0;
+
+    const emitApprovalRequired = async (payload: {
+      approvalId: string;
+      approvalToken: string;
+      toolName: string;
+      parameters: Record<string, any>;
+      message: string;
+    }) => {
+      if (approvalEmitted) return;
+      approvalEmitted = true;
+      const meta = params.toolMetaMap?.get(payload.toolName);
+      extractedSteps.push({
+        type: 'approval',
+        status: 'ApprovalRequired',
+        taskName: `Approval required: ${payload.toolName}`,
+        tool: payload.toolName,
+        input: meta?.transientDataOnly ? undefined : payload.parameters,
+        timestamp: new Date(),
+      });
+      callbacks.onStatus?.({
+        status: 'ApprovalRequired',
+        taskName: `Approval required: ${payload.toolName}`,
+        tool: payload.toolName,
+      });
+      await AgentRun.updateOne(
+        { runId: params.runId },
+        { $set: { status: 'WAITING_APPROVAL', pendingSteps: extractedSteps } }
+      );
+      await chatRepository.upsertPendingApprovalMessage(params.chatId, {
+        userPromptToAppend:
+          params.promptForPersistence && !params.userMessageAlreadyPersisted
+            ? params.promptForPersistence
+            : undefined,
+        approval: {
+          approvalId: payload.approvalId,
+          approvalToken: payload.approvalToken,
+          status: 'PENDING',
+          toolName: payload.toolName,
+          taskName: meta?.taskName || `Approval required: ${payload.toolName}`,
+          connectionId: meta?.connectionId,
+          connectionName: meta?.connectionName,
+          connectorKey: meta?.connectorKey,
+          parameters: meta?.transientDataOnly ? undefined : payload.parameters,
+          message: payload.message,
+        },
+        steps: extractedSteps,
+      });
+      await this.recordEvent(params.runId, ctx.workspaceId, ++seq, 'APPROVAL_REQUIRED', {
+        approvalId: payload.approvalId,
+        toolName: payload.toolName,
+      });
+      callbacks.onApprovalRequired?.(payload);
+    };
 
     const emitStatus = (status: string, taskName?: string, tool?: string) => {
       extractedSteps.push({
@@ -979,6 +1087,12 @@ export class AgentRuntimeService {
               });
               hasEmittedComposing = false;
               emitStatus('Solving', 'Analyzing results');
+            } else if (
+              event.event === 'on_chain_stream' &&
+              Array.isArray(event.data?.chunk?.__interrupt__) &&
+              event.data.chunk.__interrupt__.length > 0
+            ) {
+              streamedInterrupt = event.data.chunk.__interrupt__[0];
             }
           }
           break;
@@ -1065,32 +1179,20 @@ export class AgentRuntimeService {
       }
 
       // Check if execution paused at a LangGraph interrupt()
-      const graphState = await params.compiledGraph.getState({ configurable }).catch(() => null);
-      const pendingInterrupt = (graphState as any)?.tasks
-        ?.flatMap((t: any) => t.interrupts || [])
-        ?.at(0);
+      const graphState = await params.compiledGraph.getState({ configurable }).catch((err: any) => {
+        logger.warn(`[AgentRuntimeService] Failed to inspect graph state for interrupts: ${err?.message || err}`);
+        return null;
+      });
+      const pendingInterrupt =
+        (graphState as any)?.tasks
+          ?.flatMap((t: any) => t.interrupts || [])
+          ?.at(0) ?? streamedInterrupt;
 
       if (pendingInterrupt) {
         const val = (pendingInterrupt.value || {}) as Record<string, any>;
         const approvalId = String(val.approvalId || '');
         const toolName = String(val.toolName || 'tool');
-        extractedSteps.push({
-          type: 'approval',
-          status: 'ApprovalRequired',
-          taskName: `Approval required: ${toolName}`,
-          tool: toolName,
-          input: (val.args as Record<string, any>) || {},
-          timestamp: new Date(),
-        });
-        await AgentRun.updateOne(
-          { runId: params.runId },
-          { $set: { status: 'WAITING_APPROVAL', pendingSteps: extractedSteps } }
-        );
-        await this.recordEvent(params.runId, ctx.workspaceId, ++seq, 'APPROVAL_REQUIRED', {
-          approvalId,
-          toolName: val.toolName,
-        });
-        callbacks.onApprovalRequired?.({
+        await emitApprovalRequired({
           approvalId,
           approvalToken: approvalId,
           toolName,
@@ -1100,20 +1202,41 @@ export class AgentRuntimeService {
         return;
       }
 
+      if (approvalEmitted || params.wasToolApprovalEmitted?.()) {
+        return;
+      }
+
       if (!signal?.aborted) {
-        const toAppend: IChatMessage[] = [];
-        if (params.promptForPersistence && !params.userMessageAlreadyPersisted) {
-          toAppend.push({ role: 'user', content: params.promptForPersistence, createdAt: new Date() });
+        let updatedExistingApprovalMsg = false;
+        if (params.resumedApprovalId) {
+          const updated = await chatRepository.updateApprovalMessage(
+            params.chatId,
+            params.resumedApprovalId,
+            {
+              content: fullAssistantContent,
+              toolCalls: extractedToolCalls,
+              citations: extractedCitations,
+              steps: extractedSteps,
+            }
+          );
+          updatedExistingApprovalMsg = Boolean(updated);
         }
-        toAppend.push({
-          role: 'assistant',
-          content: fullAssistantContent,
-          toolCalls: extractedToolCalls.length > 0 ? extractedToolCalls : undefined,
-          citations: extractedCitations.length > 0 ? extractedCitations : undefined,
-          steps: extractedSteps.length > 0 ? extractedSteps : undefined,
-          createdAt: new Date(),
-        });
-        await chatRepository.appendMessages(params.chatId, toAppend);
+
+        if (!updatedExistingApprovalMsg) {
+          const toAppend: IChatMessage[] = [];
+          if (params.promptForPersistence && !params.userMessageAlreadyPersisted) {
+            toAppend.push({ role: 'user', content: params.promptForPersistence, createdAt: new Date() });
+          }
+          toAppend.push({
+            role: 'assistant',
+            content: fullAssistantContent,
+            toolCalls: extractedToolCalls.length > 0 ? extractedToolCalls : undefined,
+            citations: extractedCitations.length > 0 ? extractedCitations : undefined,
+            steps: extractedSteps.length > 0 ? extractedSteps : undefined,
+            createdAt: new Date(),
+          });
+          await chatRepository.appendMessages(params.chatId, toAppend);
+        }
 
         await AgentRun.updateOne(
           { runId: params.runId },
@@ -1233,6 +1356,7 @@ export class AgentRuntimeService {
       startedAt: new Date(),
     });
 
+    let toolApprovalEmitted = false;
     const { compiledGraph, maxIterations, timeoutMs, toolMetaMap } =
       await this.compileForAgentOrDefault(ctx, {
         agentId,
@@ -1242,6 +1366,15 @@ export class AgentRuntimeService {
         streaming: true,
         timezone: input.timezone,
         userTime: input.userTime,
+        onApprovalRequired: (data) => {
+          toolApprovalEmitted = true;
+          callbacks.onStatus?.({
+            status: 'ApprovalRequired',
+            taskName: `Approval required: ${data.toolName}`,
+            tool: data.toolName,
+          });
+          callbacks.onApprovalRequired?.(data);
+        },
       });
 
     // Avoid duplicating history when a LangGraph checkpoint already exists for this thread;
@@ -1290,6 +1423,7 @@ export class AgentRuntimeService {
         userMessageAlreadyPersisted,
         initialSteps,
         toolMetaMap,
+        wasToolApprovalEmitted: () => toolApprovalEmitted,
       },
       callbacks,
       signal
@@ -1307,7 +1441,25 @@ export class AgentRuntimeService {
     signal?: AbortSignal
   ) {
     const { approval, resumeCommand } = await this.resolveApproval(ctx, approvalId, decision);
-    const approved = typeof decision === 'boolean' ? decision : decision.action !== 'REJECT';
+    const resolvedAction =
+      typeof decision === 'boolean' ? (decision ? 'APPROVE' : 'REJECT') : decision.action;
+    const approved = resolvedAction !== 'REJECT';
+    const approvalStatus =
+      resolvedAction === 'REJECT'
+        ? 'REJECTED'
+        : resolvedAction === 'EDIT_APPROVE'
+          ? 'EDIT_APPROVE'
+          : 'APPROVED';
+
+    await chatRepository.updateApprovalMessage(approval.conversationId, approval.id, {
+      approvalStatus,
+      resolvedAt: new Date(),
+      ...(resolvedAction === 'EDIT_APPROVE' &&
+      typeof decision !== 'boolean' &&
+      decision.editedParameters
+        ? { editedParameters: decision.editedParameters }
+        : {}),
+    });
     const [thread, existingRun] = await Promise.all([
       chatRepository.findByChatId(approval.conversationId, {
         workspaceId: ctx.workspaceId,
@@ -1339,6 +1491,7 @@ export class AgentRuntimeService {
         runId: approval.runId,
         chatId: approval.conversationId,
         streaming: true,
+        resumedApproval: { id: approval.id, toolName: approval.toolName },
       });
 
     await AgentRun.updateOne({ runId: approval.runId }, { $set: { status: 'RUNNING' } });
@@ -1355,6 +1508,7 @@ export class AgentRuntimeService {
         userMessageAlreadyPersisted: true,
         initialSteps,
         toolMetaMap,
+        resumedApprovalId: approval.id,
       },
       callbacks,
       signal

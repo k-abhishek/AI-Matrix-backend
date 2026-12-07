@@ -983,6 +983,39 @@ export class AgentRuntimeService {
       callbacks.onStatus?.({ status, taskName, ...(tool ? { tool } : {}) });
     };
 
+    const persistThreadResult = async (contentToSave: string) => {
+      let updatedExistingApprovalMsg = false;
+      if (params.resumedApprovalId) {
+        const updated = await chatRepository.updateApprovalMessage(
+          params.chatId,
+          params.resumedApprovalId,
+          {
+            content: contentToSave,
+            toolCalls: extractedToolCalls,
+            citations: extractedCitations,
+            steps: extractedSteps,
+          }
+        );
+        updatedExistingApprovalMsg = Boolean(updated);
+      }
+
+      if (!updatedExistingApprovalMsg) {
+        const toAppend: IChatMessage[] = [];
+        if (params.promptForPersistence && !params.userMessageAlreadyPersisted) {
+          toAppend.push({ role: 'user', content: params.promptForPersistence, createdAt: new Date() });
+        }
+        toAppend.push({
+          role: 'assistant',
+          content: contentToSave,
+          toolCalls: extractedToolCalls.length > 0 ? extractedToolCalls : undefined,
+          citations: extractedCitations.length > 0 ? extractedCitations : undefined,
+          steps: extractedSteps.length > 0 ? extractedSteps : undefined,
+          createdAt: new Date(),
+        });
+        await chatRepository.appendMessages(params.chatId, toAppend);
+      }
+    };
+
     const configurable = {
       thread_id: params.chatId,
       workspaceId: ctx.workspaceId,
@@ -1008,7 +1041,12 @@ export class AgentRuntimeService {
           });
 
           for await (const event of eventStream) {
-            if (signal?.aborted) return;
+            if (signal?.aborted) {
+              if (params.resumedApprovalId || fullAssistantContent !== '' || extractedToolCalls.length > 0) {
+                await persistThreadResult(fullAssistantContent).catch(() => {});
+              }
+              return;
+            }
             if (timeoutController.signal.aborted) {
               throw new Error(`Agent execution timed out after ${params.timeoutMs}ms`);
             }
@@ -1206,65 +1244,90 @@ export class AgentRuntimeService {
         return;
       }
 
-      if (!signal?.aborted) {
-        let updatedExistingApprovalMsg = false;
-        if (params.resumedApprovalId) {
-          const updated = await chatRepository.updateApprovalMessage(
-            params.chatId,
-            params.resumedApprovalId,
-            {
-              content: fullAssistantContent,
-              toolCalls: extractedToolCalls,
-              citations: extractedCitations,
-              steps: extractedSteps,
-            }
-          );
-          updatedExistingApprovalMsg = Boolean(updated);
-        }
-
-        if (!updatedExistingApprovalMsg) {
-          const toAppend: IChatMessage[] = [];
-          if (params.promptForPersistence && !params.userMessageAlreadyPersisted) {
-            toAppend.push({ role: 'user', content: params.promptForPersistence, createdAt: new Date() });
+      // Backfill final AI message / tool calls from graphState if streamEvents missed them
+      const stateMessages = (graphState as any)?.values?.messages;
+      if (Array.isArray(stateMessages) && stateMessages.length > 0) {
+        if (fullAssistantContent === '') {
+          const lastAi = [...stateMessages]
+            .reverse()
+            .find(
+              (m: any) =>
+                m?._getType?.() === 'ai' ||
+                m?.getType?.() === 'ai' ||
+                m?.constructor?.name === 'AIMessage' ||
+                m?.type === 'ai' ||
+                m?.role === 'assistant'
+            );
+          let fallbackText = '';
+          if (typeof lastAi?.content === 'string') {
+            fallbackText = lastAi.content;
+          } else if (Array.isArray(lastAi?.content)) {
+            fallbackText = lastAi.content
+              .map((p: any) => (typeof p === 'string' ? p : typeof p?.text === 'string' ? p.text : ''))
+              .join('');
           }
-          toAppend.push({
-            role: 'assistant',
-            content: fullAssistantContent,
-            toolCalls: extractedToolCalls.length > 0 ? extractedToolCalls : undefined,
-            citations: extractedCitations.length > 0 ? extractedCitations : undefined,
-            steps: extractedSteps.length > 0 ? extractedSteps : undefined,
-            createdAt: new Date(),
-          });
-          await chatRepository.appendMessages(params.chatId, toAppend);
-        }
-
-        await AgentRun.updateOne(
-          { runId: params.runId },
-          {
-            $set: {
-              status: 'COMPLETED',
-              durationMs: Date.now() - startTime,
-              completedAt: new Date(),
-            },
-            $unset: { pendingSteps: '' },
+          if (fallbackText) {
+            fullAssistantContent = fallbackText;
+            callbacks.onToken?.(fallbackText);
           }
-        );
-
-        callbacks.onDone?.({
-          chatId: params.chatId,
-          message: fullAssistantContent,
-          toolCalls: extractedToolCalls,
-          citations: extractedCitations,
-          steps: extractedSteps,
-        });
+        }
+        if (extractedToolCalls.length === 0) {
+          const stateExtracted = this.extractFromMessages(stateMessages, seenUrls, params.toolMetaMap);
+          if (stateExtracted.toolCalls.length > 0) {
+            extractedToolCalls.push(...stateExtracted.toolCalls);
+          }
+          if (stateExtracted.citations.length > 0 && extractedCitations.length === 0) {
+            extractedCitations.push(...stateExtracted.citations);
+          }
+          if (stateExtracted.steps.length > 0 && !extractedSteps.some((s) => s.type === 'tool')) {
+            extractedSteps.push(...stateExtracted.steps);
+          }
+        }
       }
+
+      if (signal?.aborted) {
+        if (params.resumedApprovalId || fullAssistantContent !== '' || extractedToolCalls.length > 0) {
+          await persistThreadResult(fullAssistantContent).catch(() => {});
+        }
+        return;
+      }
+
+      await persistThreadResult(fullAssistantContent);
+
+      await AgentRun.updateOne(
+        { runId: params.runId },
+        {
+          $set: {
+            status: 'COMPLETED',
+            durationMs: Date.now() - startTime,
+            completedAt: new Date(),
+          },
+          $unset: { pendingSteps: '' },
+        }
+      );
+
+      callbacks.onDone?.({
+        chatId: params.chatId,
+        message: fullAssistantContent,
+        toolCalls: extractedToolCalls,
+        citations: extractedCitations,
+        steps: extractedSteps,
+      });
     } catch (err: any) {
-      if (signal?.aborted) return;
+      if (signal?.aborted) {
+        if (params.resumedApprovalId || fullAssistantContent !== '' || extractedToolCalls.length > 0) {
+          await persistThreadResult(fullAssistantContent).catch(() => {});
+        }
+        return;
+      }
       const effectiveErr =
         timeoutController.signal.aborted && !signal?.aborted
           ? new Error(`Agent execution timed out after ${params.timeoutMs}ms`)
           : err;
       if (effectiveErr?.name === 'AbortError') return;
+      const fallbackErrorContent =
+        fullAssistantContent || `Error: ${effectiveErr?.message || 'Agent execution failed'}`;
+      await persistThreadResult(fallbackErrorContent).catch(() => {});
       await this.recordEvent(params.runId, ctx.workspaceId, ++seq, 'ERROR', { message: effectiveErr.message });
       await AgentRun.updateOne(
         { runId: params.runId },
@@ -1440,7 +1503,32 @@ export class AgentRuntimeService {
     callbacks: RuntimeStreamCallbacks,
     signal?: AbortSignal
   ) {
-    const { approval, resumeCommand } = await this.resolveApproval(ctx, approvalId, decision);
+    let resolved: Awaited<ReturnType<AgentRuntimeService['resolveApproval']>>;
+    try {
+      resolved = await this.resolveApproval(ctx, approvalId, decision);
+    } catch (err: any) {
+      const snapshot = await approvalService
+        .getApprovalSnapshot(approvalId, ctx.workspaceId)
+        .catch(() => null);
+      if (snapshot && snapshot.status !== 'PENDING') {
+        const mappedStatus =
+          snapshot.status === 'APPROVED' ||
+          snapshot.status === 'REJECTED' ||
+          snapshot.status === 'EXPIRED'
+            ? snapshot.status
+            : undefined;
+        if (mappedStatus) {
+          await chatRepository
+            .updateApprovalMessage(snapshot.conversationId, snapshot.id, {
+              approvalStatus: mappedStatus,
+              resolvedAt: snapshot.resolvedAt || snapshot.expiresAt || new Date(),
+            })
+            .catch(() => {});
+        }
+      }
+      throw err;
+    }
+    const { approval, resumeCommand } = resolved;
     const resolvedAction =
       typeof decision === 'boolean' ? (decision ? 'APPROVE' : 'REJECT') : decision.action;
     const approved = resolvedAction !== 'REJECT';

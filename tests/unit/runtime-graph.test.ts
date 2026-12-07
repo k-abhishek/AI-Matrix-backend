@@ -9,6 +9,8 @@ import { AgentRun, AgentExecutionEvent } from '../../src/models/AgentRun';
 import contextWindowService from '../../src/services/contextWindow.service';
 import prisma from '../../src/lib/prisma';
 import chatRepository from '../../src/modules/chat/chat.repository';
+import approvalService from '../../src/modules/approvals/approval.service';
+import { ChatService } from '../../src/modules/chat/chat.service';
 import { AIMessage, HumanMessage } from '@langchain/core/messages';
 import { BadRequestError, ForbiddenError } from '../../src/lib/errors';
 
@@ -515,5 +517,271 @@ describe('LangGraph Runtime, Cache, Workflow DAG & Pinning Tests (Steps 3-9)', (
       })
     );
     expect(donePayload).toEqual(expect.objectContaining({ chatId: 'chat-res-1', message: 'Email sent!' }));
+  });
+
+  it('AgentRuntimeService.resumeApprovalStream patches MongoDB when approval is already expired or resolved', async () => {
+    const runtime = new AgentRuntimeService();
+    vi.spyOn(runtime, 'resolveApproval').mockRejectedValue(
+      new BadRequestError("Approval 'appr-exp-1' is already EXPIRED")
+    );
+    vi.spyOn(approvalService, 'getApprovalSnapshot').mockResolvedValue({
+      id: 'appr-exp-1',
+      workspaceId: 'org_1',
+      conversationId: 'chat-exp-1',
+      status: 'EXPIRED',
+      resolvedAt: null,
+      expiresAt: new Date('2026-12-07T10:00:00Z'),
+    });
+    vi.mocked(chatRepository.updateApprovalMessage).mockResolvedValue({ chatId: 'chat-exp-1' } as any);
+
+    await expect(
+      runtime.resumeApprovalStream(
+        { workspaceId: 'org_1', userId: 'user_1', isOrganization: true },
+        'appr-exp-1',
+        { action: 'APPROVE' },
+        {}
+      )
+    ).rejects.toThrow("Approval 'appr-exp-1' is already EXPIRED");
+
+    expect(chatRepository.updateApprovalMessage).toHaveBeenCalledWith(
+      'chat-exp-1',
+      'appr-exp-1',
+      expect.objectContaining({
+        approvalStatus: 'EXPIRED',
+        resolvedAt: new Date('2026-12-07T10:00:00Z'),
+      })
+    );
+  });
+
+  it('ChatService.getThread lazy-syncs PENDING approval cards that are APPROVED, REJECTED, or EXPIRED in Postgres', async () => {
+    const chatSvc = new ChatService(chatRepository as any);
+    const mockThread: any = {
+      chatId: 'chat-sync-1',
+      workspaceId: 'org_1',
+      messages: [
+        { role: 'user', content: 'send email', createdAt: new Date() },
+        {
+          role: 'assistant',
+          content: '',
+          approval: {
+            approvalId: 'appr-1',
+            status: 'PENDING',
+            toolName: 'gmail_send_email',
+          },
+          createdAt: new Date(),
+        },
+        {
+          role: 'assistant',
+          content: '',
+          approval: {
+            approvalId: 'appr-2',
+            status: 'PENDING',
+            toolName: 'jira_create_issue',
+          },
+          createdAt: new Date(),
+        },
+      ],
+    };
+
+    vi.mocked(chatRepository.findByChatId).mockResolvedValue(mockThread);
+    vi.mocked(chatRepository.updateApprovalMessage).mockResolvedValue(mockThread);
+    vi.spyOn(approvalService, 'getApprovalsByIds').mockResolvedValue([
+      {
+        id: 'appr-1',
+        conversationId: 'chat-sync-1',
+        status: 'EXPIRED',
+        resolvedAt: null,
+        expiresAt: new Date('2026-12-07T11:00:00Z'),
+      },
+      {
+        id: 'appr-2',
+        conversationId: 'chat-sync-1',
+        status: 'APPROVED',
+        resolvedAt: new Date('2026-12-07T11:05:00Z'),
+        expiresAt: new Date('2026-12-07T11:15:00Z'),
+      },
+    ]);
+
+    const result = await chatSvc.getThread('chat-sync-1', { workspaceId: 'org_1' });
+
+    expect(chatRepository.updateApprovalMessage).toHaveBeenCalledWith(
+      'chat-sync-1',
+      'appr-1',
+      expect.objectContaining({
+        approvalStatus: 'EXPIRED',
+        resolvedAt: new Date('2026-12-07T11:00:00Z'),
+      })
+    );
+    expect(chatRepository.updateApprovalMessage).toHaveBeenCalledWith(
+      'chat-sync-1',
+      'appr-2',
+      expect.objectContaining({
+        approvalStatus: 'APPROVED',
+        resolvedAt: new Date('2026-12-07T11:05:00Z'),
+      })
+    );
+    expect(result?.messages[1].approval?.status).toBe('EXPIRED');
+    expect(result?.messages[2].approval?.status).toBe('APPROVED');
+  });
+
+  it('AgentRuntimeService.resumeApprovalStream backfills content from graphState.values.messages if streamEvents yields no tokens', async () => {
+    const runtime = new AgentRuntimeService();
+    vi.spyOn(AgentRun, 'findOne').mockReturnValue({
+      lean: async () => ({
+        pendingSteps: [{ type: 'approval', status: 'ApprovalRequired', tool: 'gmail_send_email', timestamp: new Date() }],
+      }),
+    } as any);
+    vi.spyOn(AgentRun, 'updateOne').mockResolvedValue({} as any);
+    vi.spyOn(AgentExecutionEvent, 'create').mockResolvedValue({} as any);
+    vi.mocked(chatRepository.findByChatId).mockResolvedValue({ chatId: 'chat-gs-1', agentId: null } as any);
+    vi.mocked(chatRepository.updateApprovalMessage).mockResolvedValue({ chatId: 'chat-gs-1' } as any);
+
+    vi.spyOn(runtime, 'resolveApproval').mockResolvedValue({
+      approval: {
+        id: 'appr-gs-1',
+        runId: 'run-gs-1',
+        conversationId: 'chat-gs-1',
+        agentVersionId: null,
+        toolName: 'gmail_send_email',
+      } as any,
+      resumeCommand: { resume: { approved: true } } as any,
+    });
+
+    vi.spyOn(runtime as any, 'compileForAgentOrDefault').mockResolvedValue({
+      compiledGraph: {
+        streamEvents: vi.fn(async function* () {
+          // No on_chat_model_stream chunks emitted
+        }),
+        getState: vi.fn().mockResolvedValue({
+          tasks: [],
+          values: {
+            messages: [new AIMessage('Email was sent from graphState.')],
+          },
+        }),
+      },
+      maxIterations: 15,
+      timeoutMs: 60000,
+    });
+
+    let donePayload: any = null;
+    await runtime.resumeApprovalStream(
+      { workspaceId: 'org_1', userId: 'user_1', isOrganization: true },
+      'appr-gs-1',
+      { action: 'APPROVE' },
+      {
+        onDone: (d) => {
+          donePayload = d;
+        },
+      }
+    );
+
+    expect(chatRepository.updateApprovalMessage).toHaveBeenCalledWith(
+      'chat-gs-1',
+      'appr-gs-1',
+      expect.objectContaining({
+        content: 'Email was sent from graphState.',
+        steps: expect.arrayContaining([
+          expect.objectContaining({ type: 'approval', tool: 'gmail_send_email' }),
+          expect.objectContaining({ type: 'status', taskName: 'Resuming approved action' }),
+        ]),
+      })
+    );
+    expect(donePayload).toEqual(
+      expect.objectContaining({ chatId: 'chat-gs-1', message: 'Email was sent from graphState.' })
+    );
+  });
+
+  it('AgentRuntimeService.resumeApprovalStream persists steps and error content when resumed execution fails', async () => {
+    const runtime = new AgentRuntimeService();
+    vi.spyOn(AgentRun, 'findOne').mockReturnValue({
+      lean: async () => ({
+        pendingSteps: [{ type: 'approval', status: 'ApprovalRequired', tool: 'gmail_send_email', timestamp: new Date() }],
+      }),
+    } as any);
+    vi.spyOn(AgentRun, 'updateOne').mockResolvedValue({} as any);
+    vi.spyOn(AgentExecutionEvent, 'create').mockResolvedValue({} as any);
+    vi.mocked(chatRepository.findByChatId).mockResolvedValue({ chatId: 'chat-err-1', agentId: null } as any);
+    vi.mocked(chatRepository.updateApprovalMessage).mockResolvedValue({ chatId: 'chat-err-1' } as any);
+
+    vi.spyOn(runtime, 'resolveApproval').mockResolvedValue({
+      approval: {
+        id: 'appr-err-1',
+        runId: 'run-err-1',
+        conversationId: 'chat-err-1',
+        agentVersionId: null,
+        toolName: 'gmail_send_email',
+      } as any,
+      resumeCommand: { resume: { approved: true } } as any,
+    });
+
+    vi.spyOn(runtime as any, 'compileForAgentOrDefault').mockResolvedValue({
+      compiledGraph: {
+        streamEvents: vi.fn(async function* () {
+          throw new Error('Gmail API 500');
+        }),
+        getState: vi.fn().mockResolvedValue({ tasks: [] }),
+      },
+      maxIterations: 15,
+      timeoutMs: 60000,
+    });
+
+    let capturedErr: Error | null = null;
+    await runtime.resumeApprovalStream(
+      { workspaceId: 'org_1', userId: 'user_1', isOrganization: true },
+      'appr-err-1',
+      { action: 'APPROVE' },
+      {
+        onError: (e) => {
+          capturedErr = e;
+        },
+      }
+    );
+
+    expect(capturedErr?.message).toBe('Gmail API 500');
+    expect(chatRepository.updateApprovalMessage).toHaveBeenCalledWith(
+      'chat-err-1',
+      'appr-err-1',
+      expect.objectContaining({
+        content: 'Error: Gmail API 500',
+        steps: expect.arrayContaining([
+          expect.objectContaining({ type: 'approval', tool: 'gmail_send_email' }),
+          expect.objectContaining({ type: 'status', taskName: 'Resuming approved action' }),
+        ]),
+      })
+    );
+  });
+
+  it('AgentRuntimeService.streamExecution does not append an empty assistant message when aborted before output', async () => {
+    const runtime = new AgentRuntimeService();
+    vi.spyOn(AgentRun, 'create').mockResolvedValue({} as any);
+    vi.spyOn(AgentRun, 'updateOne').mockResolvedValue({} as any);
+    vi.spyOn(AgentExecutionEvent, 'create').mockResolvedValue({} as any);
+    vi.spyOn(mongoCheckpointSaver, 'getTuple').mockResolvedValue(undefined);
+    vi.mocked(chatRepository.findByChatId).mockResolvedValue({
+      chatId: 'chat-abort-1',
+      messages: [{ role: 'user', content: 'send a mail', createdAt: new Date() }],
+    } as any);
+
+    const abortController = new AbortController();
+    vi.spyOn(runtime as any, 'compileForAgentOrDefault').mockResolvedValue({
+      compiledGraph: {
+        streamEvents: vi.fn(async function* () {
+          abortController.abort();
+          yield { event: 'on_chain_start', name: 'LangGraph', data: {} };
+        }),
+        getState: vi.fn().mockResolvedValue({ tasks: [] }),
+      },
+      maxIterations: 15,
+      timeoutMs: 60000,
+    });
+
+    await runtime.streamExecution(
+      { workspaceId: 'org_1', userId: 'user_1', isOrganization: true },
+      { chatId: 'chat-abort-1', prompt: 'send a mail' },
+      {},
+      abortController.signal
+    );
+
+    expect(chatRepository.appendMessages).not.toHaveBeenCalled();
   });
 });

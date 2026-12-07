@@ -282,6 +282,55 @@ export class ApprovalService {
 
     return storedParams;
   }
+
+  /**
+   * Expires any stale approvals and returns current status snapshots for the given IDs.
+   */
+  async getApprovalsByIds(
+    ids: string[],
+    workspaceId?: string
+  ): Promise<Array<{ id: string; conversationId: string; status: string; resolvedAt: Date | null; expiresAt: Date }>> {
+    if (ids.length === 0) return [];
+    await this.expireStaleApprovals(workspaceId);
+    return prisma.agentApproval.findMany({
+      where: {
+        id: { in: ids },
+        ...(workspaceId ? { workspaceId } : {}),
+      },
+      select: {
+        id: true,
+        conversationId: true,
+        status: true,
+        resolvedAt: true,
+        expiresAt: true,
+      },
+    }) as any;
+  }
+
+  /**
+   * Expires stale approvals and returns the latest status snapshot for a single approval.
+   */
+  async getApprovalSnapshot(
+    approvalId: string,
+    workspaceId?: string
+  ): Promise<{ id: string; workspaceId: string; conversationId: string; status: string; resolvedAt: Date | null; expiresAt: Date } | null> {
+    await this.expireStaleApprovals(workspaceId);
+    const row = (await prisma.agentApproval.findUnique({
+      where: { id: approvalId },
+      select: {
+        id: true,
+        workspaceId: true,
+        conversationId: true,
+        status: true,
+        resolvedAt: true,
+        expiresAt: true,
+      },
+    })) as any;
+    if (!row || (workspaceId && row.workspaceId !== workspaceId)) {
+      return null;
+    }
+    return row;
+  }
 }
 
 export const approvalService = new ApprovalService();

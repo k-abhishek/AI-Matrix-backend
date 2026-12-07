@@ -10,12 +10,14 @@ import chatRepository, {
   ChatThreadSummary,
 } from "./chat.repository";
 import {
+  ChatApprovalStatus,
   IChatMessage,
   IToolCall,
   IChatCitation,
   IChatStep,
   IChatThread,
 } from "../../models/ChatThread";
+import approvalService from "../approvals/approval.service";
 import logger from "../../lib/logger";
 import modelFactoryService from "../../services/modelFactory.service";
 import contextWindowService from "../../services/contextWindow.service";
@@ -899,10 +901,58 @@ Use these tools whenever the user's request involves those services. If a tool r
   }
 
   /**
-   * Retrieves a chat thread with all its messages.
+   * Retrieves a chat thread with all its messages, lazy-syncing any pending approval cards
+   * whose status has already changed (approved, rejected, or expired) in PostgreSQL.
    */
   async getThread(chatId: string, scope?: ChatThreadScope): Promise<IChatThread | null> {
-    return this.repo.findByChatId(chatId, scope);
+    const thread = await this.repo.findByChatId(chatId, scope);
+    if (!thread) {
+      return null;
+    }
+
+    const pendingIds = thread.messages
+      .filter((m) => m.approval?.status === "PENDING" && m.approval?.approvalId)
+      .map((m) => m.approval!.approvalId);
+
+    if (pendingIds.length > 0) {
+      try {
+        const snapshots = await approvalService.getApprovalsByIds(
+          pendingIds,
+          scope?.workspaceId || thread.workspaceId
+        );
+        const byId = new Map(snapshots.map((s) => [s.id, s]));
+
+        for (const msg of thread.messages) {
+          if (msg.approval?.status !== "PENDING") continue;
+          const snap = byId.get(msg.approval.approvalId);
+          if (!snap || snap.status === "PENDING") continue;
+          if (
+            snap.status !== "APPROVED" &&
+            snap.status !== "REJECTED" &&
+            snap.status !== "EXPIRED"
+          ) {
+            continue;
+          }
+
+          const mappedStatus = snap.status as ChatApprovalStatus;
+          const resolvedAt = snap.resolvedAt || snap.expiresAt || new Date();
+
+          await this.repo.updateApprovalMessage(chatId, snap.id, {
+            approvalStatus: mappedStatus,
+            resolvedAt,
+          });
+
+          msg.approval.status = mappedStatus;
+          msg.approval.resolvedAt = resolvedAt;
+        }
+      } catch (err: any) {
+        logger.warn(
+          `[ChatService] Failed to sync pending approval statuses for chatId=${chatId}: ${err?.message || err}`
+        );
+      }
+    }
+
+    return thread;
   }
 
   /**

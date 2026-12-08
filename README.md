@@ -1,6 +1,6 @@
-# AI Matrix — Backend Service & Autonomous RAG Engine
+# AI Matrix — Backend Service & Autonomous Agent Platform
 
-A production-grade, high-throughput backend for the **AI Matrix** platform. Built with **Fastify 5**, **TypeScript**, **Prisma ORM**, **PostgreSQL**, **MongoDB (Mongoose)**, and **Qdrant Vector Database**, this service orchestrates automated website crawling, token-preserving content chunking, vector embedding generation, conversational RAG agents, and an extensible **Model Context Protocol (MCP)** and **Connector Platform**.
+A production-grade, high-throughput backend for the **AI Matrix** platform. Built with **Fastify 5**, **TypeScript**, **LangGraph**, **Prisma ORM (PostgreSQL)**, **MongoDB (Mongoose)**, and **Qdrant Vector Database**, this service orchestrates configurable AI agents, LangGraph stateful execution with Human-in-the-Loop (HITL) approvals, automated website crawling, knowledge base ingestion, vector embedding generation, and an extensible **Model Context Protocol (MCP)** and **Connector Platform**.
 
 ---
 
@@ -10,7 +10,7 @@ A production-grade, high-throughput backend for the **AI Matrix** platform. Buil
                       ┌───────────────────────────────────────┐
                       │ Frontend Clients (Web / Next.js / API)│
                       └──────────────────┬────────────────────┘
-                                         │ HTTP / JSON (REST & OpenAPI)
+                                         │ HTTP / JSON / SSE (REST & OpenAPI)
                                          ▼
                       ┌───────────────────────────────────────┐
                       │        Fastify 5 API Gateway          │
@@ -23,21 +23,21 @@ A production-grade, high-throughput backend for the **AI Matrix** platform. Buil
               ▼                              ▼                              ▼
 ┌───────────────────────────┐  ┌───────────────────────────┐  ┌───────────────────────────┐
 │     PostgreSQL / Prisma   │  │    MongoDB / Mongoose     │  │       Qdrant Vector DB    │
-│ - Crawlers & Crawl Runs   │  │ - Multi-Turn Chat Threads │  │ - 768-dim Embeddings      │
-│ - Crawled Pages & Chunks  │  │ - Chat Messages & History │  │ - Vector Similarity Index │
-│ - Connector Definitions   │  │ - Execution Logs & Traces │  │ - 4 GiB Budget Enforcement│
-│ - Connections & Tools     │  └───────────────────────────┘  └───────────────────────────┘
-│ - AES-256-GCM Vault       │
-│ - Agent Bindings & Audits │
+│ - Agents, Versions, Skills│  │ - Multi-Turn Chat Threads │  │ - 768-dim Embeddings      │
+│ - Knowledge Bases & Docs  │  │ - LangGraph Checkpoints   │  │ - Vector Similarity Index │
+│ - Crawlers & Crawl Runs   │  │ - Long-Term Agent Memory  │  │ - 4 GiB Budget Enforcement│
+│ - Connectors & Vault      │  │ - Agent Runs & Tool Logs  │  └───────────────────────────┘
+│ - Legal Research Corpus   │  └───────────────────────────┘
 └───────────────────────────┘
               │                              │                              │
               ▼                              ▼                              ▼
 ┌───────────────────────────┐  ┌───────────────────────────┐  ┌───────────────────────────┐
-│ Ingestion & Crawl Engine  │  │  Autonomous RAG Agent     │  │ Unified Connector / MCP   │
-│ - Sitemap XML Discovery   │  │ - LangChain Integration   │  │ - Model Context Protocol  │
-│ - Cheerio Content Parser  │  │ - Multi-Provider Fallback │  │ - Streamable HTTP & SSE   │
-│ - Google GenAI Embeddings │  │   (Gemini, Groq, Claude)  │  │ - Native (Slack, Gmail)   │
-│ - Incremental Delta Crawl │  │ - Dynamic Tool Binding    │  │ - OAuth 2.0 PKCE Flow     │
+│ Ingestion & Crawl Engine  │  │  LangGraph Agent Runtime  │  │ Unified Connector / MCP   │
+│ - Sitemap XML Discovery   │  │ - Stateful Graph & HITL   │  │ - Model Context Protocol  │
+│ - Cheerio / PDF / DOCX    │  │ - Multi-Provider LLMs     │  │ - Streamable HTTP & SSE   │
+│ - Google GenAI Embeddings │  │   (Gemini, Groq, OpenAI,  │  │ - Native (Slack, Gmail,   │
+│ - Knowledge & Legal RAG   │  │    Anthropic, Ollama)     │  │   GitHub, Notion, Jira,   │
+│ - Incremental Delta Crawl │  │ - Skills & Memory Binding │  │   ClickUp) & OAuth PKCE   │
 └───────────────────────────┘  └───────────────────────────┘  └───────────────────────────┘
 ```
 
@@ -45,17 +45,18 @@ A production-grade, high-throughput backend for the **AI Matrix** platform. Buil
 
 | Layer | Technology | Description |
 |---|---|---|
-| **Runtime & Language** | Node.js 22 LTS, TypeScript (ES2020) | Type-safe domain models, DTOs, and runtime validation |
-| **HTTP Framework** | Fastify 5 | High-throughput async web framework with encapsulated plugins |
-| **Relational Database** | PostgreSQL via Prisma 6.4.1 | Schema, relational integrity, foreign keys, cascades, and migrations |
-| **Document Store** | MongoDB via Mongoose 9.12.1 | Multi-turn chat persistence, citation tracking, execution traces |
+| **Runtime & Language** | Node.js 20/22 LTS, TypeScript | Type-safe domain models, DTOs, and runtime validation |
+| **HTTP Framework** | Fastify 5 | High-throughput async web framework with encapsulated plugins & SSE streaming |
+| **Relational Database** | PostgreSQL via Prisma 6.4.1 | Agents, versions, skills, knowledge bases, crawlers, connectors, and legal corpus |
+| **Document Store** | MongoDB via Mongoose 9.12.1 | Chat threads, LangGraph checkpoints, long-term memory, and execution run logs |
 | **Vector Database** | Qdrant (via `@langchain/qdrant`) | HNSW vector indexing, cosine similarity, payload filtering |
 | **Embeddings** | Google Generative AI (`text-embedding-004`) | 768-dimension semantic embeddings via `@langchain/google-genai` |
-| **LLM Orchestration** | LangChain (`@langchain/core`) | Agent tool loops with support for Gemini, Groq, OpenAI, and Anthropic |
+| **Agent Orchestration** | LangGraph & LangChain (`@langchain/langgraph`, `@langchain/core`) | Stateful agent graphs, HITL interrupts, and multi-provider LLMs (Gemini, Groq, OpenAI, Anthropic, Ollama) |
 | **Tool Integration** | `@modelcontextprotocol/sdk` (MCP) | Model Context Protocol client for stdio, HTTP-SSE, and Streamable HTTP |
 | **Authentication** | Clerk (`@clerk/fastify`) | Multi-tenant authentication, organization/workspace tenancy, and JWT verification |
-| **Data Scraping** | Cheerio, fast-xml-parser | Fast server-side HTML content extraction and recursive sitemap parsing |
-| **Security & Cryptography**| Node.js `crypto` (AES-256-GCM) | Encrypted credential vault with unique IVs, auth tags, and key rotation |
+| **Content & Document Parsing** | Cheerio, `fast-xml-parser`, `pdf-parse`, `mammoth` | HTML content extraction, recursive XML sitemap parsing, PDF and DOCX ingestion |
+| **Web Search & Enrichment** | Exa Search, Brandfetch | External web search grounding and domain brand/logo enrichment |
+| **Security & Cryptography** | Node.js `crypto` (AES-256-GCM) | Encrypted credential vault with unique IVs, auth tags, and key rotation |
 | **API Documentation** | `@fastify/swagger`, `@fastify/swagger-ui` | Auto-generated OpenAPI 3.0 specs and interactive UI at `/documentation` |
 | **Testing** | Vitest | Fast unit and integration tests |
 
@@ -63,40 +64,38 @@ A production-grade, high-throughput backend for the **AI Matrix** platform. Buil
 
 ## Key Backend Capabilities
 
-### 1. Web Crawler & Vector Ingestion Engine
-- **Recursive Sitemap Discovery**: Automatically parses XML sitemaps and nested `<sitemapindex>` files, sanitizes tracking parameters, and filters by host and glob patterns (`includePatterns` / `excludePatterns`).
-- **SSRF Hardening**: Custom `FetcherService` and `ssrf-guard` strictly block private network ranges (`127.0.0.0/8`, `10.0.0.0/8`, `192.168.0.0/16`, `172.16-31.x.x`), cloud metadata endpoints (`169.254.169.254`, `metadata.google.internal`), and redirect loops.
-- **Content Cleaning & Boilerplate Removal**: Strips navigation, headers, footers, forms, scripts, ads, and modals using Cheerio, focusing on semantic content containers (`main`, `article`, `[role="main"]`).
-- **Token-Aware Chunking**: Splits extracted text into ~700-token blocks with 100-token overlaps while respecting sentence boundaries.
-- **Incremental Crawling & Deduplication**: Computes SHA-256 hashes of page content. Re-crawls skip unchanged pages, avoiding redundant embedding generation, and clean up orphaned vectors when content shrinks.
-- **Qdrant Storage Budget Enforcement**: Tracks vector collection sizes against a configurable ceiling (default 4 GiB). Automatically halts ingestion at 85% capacity with a `PARTIALLY_COMPLETED` status.
-- **In-Process Lifecycle & Crash Recovery**: Manages runs with `PENDING`, `RUNNING`, `COMPLETED`, `CANCELLED`, and `INTERRUPTED` states. In-flight crawls can be aborted cooperatively via `AbortController`, and uncompleted runs from server crashes are marked `INTERRUPTED` on startup.
+### 1. Configurable Agents, LangGraph Runtime & HITL Approvals
+- **Versioned Agent Lifecycle**: Create, draft, validate, publish, duplicate, archive, roll back, and revoke immutable `AgentVersion` snapshots.
+- **LangGraph Stateful Execution**: Compiles dynamic agent graphs (`graph-builder.service.ts`) with MongoDB-backed checkpointing (`LangGraphCheckpoint`), iteration limits, and streaming SSE responses.
+- **Human-in-the-Loop (HITL) Approvals**: Supports interrupting tool calls that require user confirmation (`APPROVE`, `EDIT_APPROVE`, `REJECT`) and resuming execution seamlessly via `/api/approvals`, `/api/agents/approvals/:approvalId/resolve`, or `/api/chat/approve`.
+- **Cross-Thread Long-Term Memory**: Persists and manages per-user, per-agent memories across threads (`LongTermMemory`).
+- **Execution Observability**: Tracks `AgentRun` records and tool execution logs for run inspection.
 
-### 2. Semantic Vector Search
-- **Cosine Similarity Search**: Performs high-speed nearest-neighbor queries against Qdrant collections.
-- **Score Filtering & Pagination**: Discards weak matches below configurable relevance thresholds (default 0.5) and supports paginated retrieval.
-- **Detailed Payload Metadata**: Returns match score, chunk text, canonical URL, page title, chunk index, and crawler metadata.
+### 2. Knowledge Bases & Skills Platform
+- **Tenant-Isolated Knowledge Bases**: Create workspace knowledge bases, ingest text/documents, test retrieval quality, and attach knowledge bases to specific agents.
+- **Modular Skills**: Author custom skills with draft, validate, publish, and isolated dry-run test workflows, and attach skills to agent drafts.
 
-### 3. Conversational RAG Agent
-- **Autonomous Tool-Calling Agent**: Leverages LangChain agent loops with dynamic model selection (`gemini-2.5-flash-lite`, Groq Llama, OpenAI, Claude).
-- **Knowledge Base Grounding**: Equips the agent with a `search_knowledge_base` tool to query Qdrant and cite indexed documentation.
-- **Conversation State in MongoDB**: Preserves full multi-turn chat threads, tool call inputs/outputs, citations, and metadata in `ChatThread`.
-- **Sliding Context Window Management**: Automatically trims conversation history to prevent context overflow while preserving essential instructions.
+### 3. Web Crawler & Vector Ingestion Engine
+- **Recursive Sitemap Discovery**: Parses XML sitemaps and nested `<sitemapindex>` files, sanitizes tracking parameters, and filters by host and glob patterns (`includePatterns` / `excludePatterns`).
+- **SSRF Hardening**: Custom `FetcherService` and `ssrf-guard` block private network ranges (`127.0.0.0/8`, `10.0.0.0/8`, `192.168.0.0/16`, `172.16-31.x.x`), cloud metadata endpoints (`169.254.169.254`, `metadata.google.internal`), and redirect loops.
+- **Content Cleaning & Token-Aware Chunking**: Strips boilerplate using Cheerio and splits extracted text into ~700-token blocks with 100-token overlaps while respecting sentence boundaries.
+- **Incremental Crawling & Deduplication**: Computes SHA-256 content hashes to skip unchanged pages on re-crawls and clean up orphaned vectors.
+- **Qdrant Storage Budget Enforcement**: Tracks vector collection sizes against a configurable ceiling (default 4 GiB) and halts ingestion at 85% capacity with `PARTIALLY_COMPLETED`.
+- **Crash Recovery**: Manages `PENDING`, `RUNNING`, `COMPLETED`, `CANCELLED`, and `INTERRUPTED` states with `AbortController` cancellation.
 
-### 4. Unified Connector & MCP Platform
-- **Model Context Protocol (MCP)**: Native integration with `@modelcontextprotocol/sdk` supporting **Streamable HTTP**, **Legacy HTTP SSE**, and **stdio** server transports.
-- **Multi-Tenant Workspace Connections**: Users connect services either at the personal user level or organization workspace level.
-- **Native & Custom Connectors**: Out-of-the-box definitions for Slack, Gmail, GitHub, custom REST endpoints, and arbitrary MCP servers.
-- **AES-256-GCM Credential Vault**: Secures API keys, bearer tokens, and OAuth credentials with authenticated symmetric encryption, storing IVs and auth tags.
-- **OAuth 2.0 PKCE Engine**: Manages the end-to-end authorization code grant with code verifiers, state validation, token exchanges, and token refreshes.
-- **Tool Execution Engine**: Dynamically executes MCP and native tools with input schema validation, approval workflows (`requiresApproval`), per-minute rate limits, and audit logging.
-- **Agent Bindings**: Allows specific AI agents to be bound to a subset of enabled tools from configured connections.
+### 4. Semantic Search & Conversational RAG Chat
+- **Unified Vector Search**: Executes cosine similarity queries against Qdrant with configurable score thresholds and metadata payloads.
+- **Streaming Conversational Chat**: Multi-turn chat threads stored in MongoDB with SSE streaming (`/api/chat/stream`), sliding context window management, citation tracking, and Exa web search / knowledge base grounding.
 
-### 5. Multi-Tenant Security & Observability
-- **Clerk Authentication**: Validates session tokens and injects `auth.userId` and `auth.orgId` into request contexts.
-- **CORS Protection**: Whitelists configured production frontends (`ai-matrix-dun.vercel.app`, `ai-matrix-k6qw.vercel.app`) and local development ports (`3000`, `5173`).
-- **Interactive OpenAPI Documentation**: Full documentation served at `/documentation` (with `/docs` convenience redirect).
-- **Health & Readiness Checks**: Liveness probe at `/api/health` and multi-service readiness check at `/api/ready` verifying PostgreSQL and Qdrant connectivity.
+### 5. Unified Connector & MCP Platform
+- **Model Context Protocol (MCP)**: Native integration with `@modelcontextprotocol/sdk` supporting **Streamable HTTP**, **Legacy HTTP SSE**, and **stdio** transports.
+- **Native & Custom Connectors**: Built-in adapters for **Slack**, **Gmail**, **GitHub**, **Notion**, **Jira**, and **ClickUp**, alongside custom REST and arbitrary MCP servers.
+- **AES-256-GCM Credential Vault**: Encrypts API keys, bearer tokens, and OAuth credentials with unique IVs and auth tags.
+- **OAuth 2.0 PKCE Engine**: End-to-end authorization code grant with code verifiers, state validation, token exchange, and token refresh.
+- **Agent Bindings & Execution**: Bind specific connections and tool permissions to agents with rate limiting and audit logging.
+
+### 6. Indian Legal Research Module
+- **Specialized Legal RAG**: Dedicated `src/modules/legal-research` pipeline featuring a LangGraph research workflow, hybrid search, canonical evidence hydration, temporal and jurisdiction reasoning, citation validation, and a corpus ingestion script (`npm run legal:ingest`).
 
 ---
 
@@ -109,10 +108,59 @@ All API routes are prefixed under `/api`.
 |---|---|---|
 | `GET` | `/api` | API status and documentation link |
 | `GET` | `/api/health` | Service liveness probe (uptime, status, timestamp) |
-| `GET` | `/api/ready` | Readiness check (tests PostgreSQL and Qdrant connectivity) |
-| `GET` | `/documentation` | Interactive Swagger / OpenAPI documentation UI |
+| `GET` | `/api/health/ready` | Readiness check (PostgreSQL and Qdrant connectivity) |
+| `GET` | `/api/ready` | Redirects to `/api/health/ready` |
+| `GET` | `/documentation` | Interactive Swagger / OpenAPI documentation UI (`/docs` redirects here) |
 
-### Crawlers & Crawl Operations
+### Agents, Runtime, Memory & Observability
+| Method | Endpoint | Description |
+|---|---|---|
+| `POST` | `/api/agents` | Create a new configurable agent with an initial draft |
+| `GET` | `/api/agents` | List agents accessible in the workspace |
+| `GET` | `/api/agents/:agentId` | Get agent details and versions |
+| `PATCH` | `/api/agents/:agentId` | Update agent metadata or draft configuration |
+| `DELETE` | `/api/agents/:agentId` | Archive an agent |
+| `POST` | `/api/agents/:agentId/duplicate` | Duplicate an agent into a new personal draft |
+| `POST` | `/api/agents/:agentId/validate` | Validate the current draft configuration |
+| `POST` | `/api/agents/:agentId/publish` | Publish validated draft as an immutable `AgentVersion` |
+| `POST` | `/api/agents/:agentId/rollback` | Roll back active version to a previously published version |
+| `GET` | `/api/agents/:agentId/versions` | List all versions for an agent |
+| `POST` | `/api/agents/:agentId/versions/:versionId/revoke` | Revoke a published agent version |
+| `POST` | `/api/agents/:agentId/execute` | Execute a configured agent |
+| `GET` | `/api/agents/:agentId/runs` | List execution runs for an agent |
+| `GET` | `/api/agents/runs/:runId` | Inspect execution events and tool logs for a run |
+| `POST` | `/api/agents/approvals/:approvalId/resolve` | Approve or reject a pending HITL approval |
+| `GET` | `/api/agents/:agentId/memories` | List cross-thread memories for the user and agent |
+| `DELETE` | `/api/agents/:agentId/memories` | Clear cross-thread memories for the user and agent |
+
+### HITL Approvals
+| Method | Endpoint | Description |
+|---|---|---|
+| `GET` | `/api/approvals` | List pending HITL approvals for the current workspace/user |
+| `POST` | `/api/approvals/:approvalId/resolve` | Resolve a pending HITL approval (`APPROVE`, `EDIT_APPROVE`, `REJECT`) |
+
+### Knowledge Bases & Skills
+| Method | Endpoint | Description |
+|---|---|---|
+| `POST` | `/api/knowledge-bases` | Create a workspace knowledge base |
+| `GET` | `/api/knowledge-bases` | List accessible knowledge bases |
+| `GET` | `/api/knowledge-bases/:kbId` | Get knowledge base details |
+| `POST` | `/api/knowledge-bases/:kbId/documents` | Ingest a text document into a knowledge base |
+| `POST` | `/api/knowledge-bases/:kbId/test-retrieval` | Test tenant-isolated retrieval on a knowledge base |
+| `GET` | `/api/agents/:agentId/knowledge-bases` | List knowledge bases attached to an agent |
+| `POST` | `/api/agents/:agentId/knowledge-bases` | Attach a knowledge base to an agent |
+| `DELETE` | `/api/agents/:agentId/knowledge-bases/:kbId` | Detach a knowledge base from an agent |
+| `POST` | `/api/skills` | Create a custom skill |
+| `GET` | `/api/skills` | List available skills |
+| `GET` | `/api/skills/:skillId` | Get skill details and versions |
+| `PATCH` | `/api/skills/:skillId` | Update skill draft |
+| `POST` | `/api/skills/:skillId/validate` | Validate skill draft |
+| `POST` | `/api/skills/:skillId/publish` | Publish skill version |
+| `POST` | `/api/skills/:skillId/test` | Test skill in an isolated dry run |
+| `POST` | `/api/agents/:agentId/skills` | Attach a skill to an agent draft |
+| `DELETE` | `/api/agents/:agentId/skills/:skillId` | Detach a skill from an agent draft |
+
+### Crawlers & Crawl Runs
 | Method | Endpoint | Description |
 |---|---|---|
 | `POST` | `/api/crawlers` | Create a new crawler configuration |
@@ -124,61 +172,48 @@ All API routes are prefixed under `/api`.
 | `POST` | `/api/crawlers/:id/crawl/full` | Trigger a full re-crawl (forces re-embedding) |
 | `POST` | `/api/crawlers/:id/cancel` | Cooperatively abort an active crawl run |
 | `GET` | `/api/crawlers/:crawlerId/metrics` | Get detailed storage and page metrics |
-
-### Crawl Runs & Progress Monitoring
-| Method | Endpoint | Description |
-|---|---|---|
-| `GET` | `/api/crawl-runs` | List crawl runs with pagination (`?page=1&limit=20`) |
+| `GET` | `/api/crawl-runs` | List crawl runs with pagination |
 | `GET` | `/api/crawl-runs/:runId` | Get crawl run status, timing, and storage metrics |
 | `GET` | `/api/crawl-runs/:runId/progress` | Real-time progress polling endpoint for active runs |
-| `GET` | `/api/crawl-runs/:runId/pages` | Paginated page-level crawl logs (`?status=COMPLETED`) |
+| `GET` | `/api/crawl-runs/:runId/pages` | Paginated page-level crawl logs |
 
-### Semantic Vector Search
+### Semantic Search & Conversational Chat
 | Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/api/search` | Execute semantic vector search (`?q=...&limit=10&threshold=0.5`) |
-
-### Conversational RAG Chat
-| Method | Endpoint | Description |
-|---|---|---|
-| `POST` | `/api/chat` | Send a message to the AI agent (creates or continues thread) |
+| `POST` | `/api/search` | Execute unified semantic vector search |
+| `POST` | `/api/chat` | Initialize a chat thread |
+| `POST` | `/api/chat/stream` | Stream chat message response via SSE |
+| `POST` | `/api/chat/approve` | Resolve pending tool approval and stream resumed turn |
 | `GET` | `/api/chat` | List all chat threads for the current workspace/user |
 | `GET` | `/api/chat/:chatId` | Get full message history and citations for a thread |
 | `DELETE` | `/api/chat/:chatId` | Delete a conversation thread |
 
-### Connector Platform Catalog & Connections
+### Connector Platform, MCP, OAuth & Brands
 | Method | Endpoint | Description |
 |---|---|---|
 | `GET` | `/api/connectors` | List available connector definitions (native, MCP, custom) |
 | `GET` | `/api/connectors/:id` | Get details and configuration schema for a connector |
-| `GET` | `/api/connections` | List active connections in the workspace |
 | `POST` | `/api/connections` | Create a new connection instance |
+| `POST` | `/api/connections/connect` | Create and immediately connect a connection |
+| `GET` | `/api/connections` | List active connections in the workspace |
 | `GET` | `/api/connections/:id` | Get connection details, tools, and discovery status |
 | `PATCH` | `/api/connections/:id` | Update connection configuration or enabled tools |
 | `DELETE` | `/api/connections/:id` | Delete a connection and revoke credentials |
+| `POST` | `/api/connections/:id/refresh` | Refresh connection credentials/tokens |
+| `POST` | `/api/connections/:id/discover` | Discover tools, resources, and prompts |
+| `GET` | `/api/connections/:id/tools` | List discovered tools for a connection |
+| `GET` | `/api/connections/:id/resources` | List discovered resources for a connection |
+| `GET` | `/api/connections/:id/prompts` | List discovered prompts for a connection |
 | `POST` | `/api/connections/:id/test` | Test connectivity to the remote service / MCP server |
-| `POST` | `/api/connections/:id/discover` | Discover tools, resources, and prompts from the connector |
 | `POST` | `/api/connections/:id/execute` | Execute a tool provided by this connection |
-
-### Model Context Protocol (MCP) Management
-| Method | Endpoint | Description |
-|---|---|---|
-| `POST` | `/api/mcp/probe` | Probe an MCP server endpoint for capabilities and health |
-| `POST` | `/api/mcp/discover` | Inspect and discover tools/prompts from a remote MCP URL |
-| `POST` | `/api/mcp/execute` | Invoke an MCP tool with schema validation |
-
-### OAuth 2.0 & Authentication
-| Method | Endpoint | Description |
-|---|---|---|
-| `GET` | `/api/connections/:id/auth/start` | Initiate OAuth 2.0 PKCE flow (returns redirect URL) |
-| `GET` | `/api/oauth/callback` | OAuth 2.0 callback endpoint for token exchange |
-
-### Agent Connector Bindings & Brandfetch
-| Method | Endpoint | Description |
-|---|---|---|
-| `GET` | `/api/agents/:agentId/connectors` | List connectors bound to a specific agent |
-| `POST` | `/api/agents/:agentId/connectors` | Bind a connector and allowed tools to an agent |
-| `DELETE` | `/api/agents/:agentId/connectors/:connectionId` | Remove a connector binding from an agent |
+| `POST` | `/api/mcp/discover` | Probe and discover remote MCP server capabilities |
+| `POST` | `/api/mcp/test` | Test connectivity to a remote MCP server |
+| `POST` | `/api/connections/:id/auth` | Initiate OAuth 2.0 PKCE flow or save API credentials |
+| `GET` | `/api/oauth/callback` | OAuth 2.0 authorization callback endpoint |
+| `GET` | `/api/agents/:agentId/connectors` | List connector bindings for an agent |
+| `POST` | `/api/agents/:agentId/connectors` | Bind a connector connection to an agent |
+| `PATCH` | `/api/agents/:agentId/connectors/:connectionId` | Update agent connector binding permissions |
+| `DELETE` | `/api/agents/:agentId/connectors/:connectionId` | Unbind connector connection from an agent |
 | `GET` | `/api/brands/:domain` | Retrieve brand metadata and logos via Brandfetch |
 
 ---
@@ -191,8 +226,8 @@ Configuration is validated on startup via **Zod** (`src/config/env.ts`). Create 
 cp .env.example .env
 ```
 
-| Variable | Type | Description |
-|---|---|---|
+| Variable | Type | Default | Description |
+|---|---|---|---|
 | `NODE_ENV` | String | `development` | Environment mode (`development`, `production`, `test`) |
 | `PORT` | Number | `4000` | Application server port |
 | `LOG_LEVEL` | String | `info` | Pino log level (`debug`, `info`, `warn`, `error`) |
@@ -212,28 +247,39 @@ cp .env.example .env
 | **Embeddings & LLMs** | | | |
 | `EMBEDDING_PROVIDER` | String | `google` | Embeddings provider (`google`) |
 | `EMBEDDING_MODEL` | String | `text-embedding-004` | Google embedding model |
-| `GOOGLE_API_KEY` | String | *(Required for crawl)* | Google Generative AI API key |
-| `AGENT_PROVIDER` | String | `auto` | LLM provider (`google`, `groq`, `openai`, `anthropic`, `auto`) |
-| `AGENT_MODEL` | String | `gemini-2.5-flash-lite` | Chat LLM model identifier |
+| `EMBEDDING_BATCH_SIZE` | Number | `32` | Batch size for embedding generation |
+| `GOOGLE_API_KEY` | String | `""` | Google Generative AI API key (required for embeddings) |
+| `AGENT_PROVIDER` | String | `auto` | LLM provider (`google`, `groq`, `openai`, `anthropic`, `ollama`, `auto`) |
+| `AGENT_MODEL` | String | `gemini-3.5-flash-lite` | Chat LLM model identifier |
 | `GEMINI_API_KEY` | String | `""` | Google Gemini API key |
 | `GROQ_API_KEY` | String | `""` | Groq API key |
 | `OPENAI_API_KEY` | String | `""` | OpenAI API key |
 | `ANTHROPIC_API_KEY` | String | `""` | Anthropic Claude API key |
+| `OLLAMA_URL` | String | `""` | Ollama server base URL (for local models) |
+| `OLLAMA_MODEL` | String | `""` | Ollama model name |
+| `OLLAMA_NUM_CTX` | Number | `32768` | Ollama context window size |
 | **Crawler Engine** | | | |
 | `CRAWLER_MAX_CONCURRENCY` | Number | `3` | Max concurrent worker fetches per crawl |
-| `CRAWLER_REQUEST_TIMEOUT_MS`| Number | `15000` | HTTP fetch timeout in milliseconds |
+| `CRAWLER_REQUEST_TIMEOUT_MS` | Number | `15000` | HTTP fetch timeout in milliseconds |
 | `CRAWLER_MAX_PAGES_PER_RUN` | Number | `1000` | Hard cap on pages per crawl run |
-| `CRAWLER_MAX_RESPONSE_BYTES`| Number | `5242880` | Max response body size (5 MB) |
+| `CRAWLER_MAX_RESPONSE_BYTES` | Number | `5242880` | Max response body size (5 MB) |
 | `CRAWLER_MAX_REDIRECTS` | Number | `5` | Maximum redirects allowed |
 | `CRAWLER_DEFAULT_DELAY_MS` | Number | `500` | Courtesy delay between HTTP requests |
 | `CHUNK_SIZE` | Number | `700` | Target tokens per text chunk |
 | `CHUNK_OVERLAP` | Number | `100` | Overlap tokens between consecutive chunks |
-| **Storage & Integrations** | | | |
+| **Storage, OAuth & Integrations** | | | |
 | `QDRANT_STORAGE_BUDGET_BYTES` | Number | `4294967296` | 4 GiB storage ceiling |
 | `QDRANT_STORAGE_STOP_THRESHOLD_PERCENT` | Number | `85` | Ingestion halt threshold (85% of budget) |
 | `BRANDFETCH_API_KEY` | String | `""` | Optional Brandfetch API key for logo enrichment |
-| `OAUTH_REDIRECT_BASE_URL` | String | `http://localhost:3000/api/oauth/callback` | OAuth redirect endpoint |
+| `EXA_API_KEY` | String | `""` | Optional Exa Web Search API key |
+| `OAUTH_REDIRECT_BASE_URL` | String | `http://localhost:4000/api/oauth/callback` | OAuth redirect endpoint |
 | `FRONTEND_REDIRECT_BASE_URL` | String | `http://localhost:5173/connector` | Frontend landing URL after OAuth flow |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | String | `""` | Google OAuth credentials |
+| `SLACK_CLIENT_ID` / `SLACK_CLIENT_SECRET` | String | `""` | Slack OAuth credentials |
+| `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | String | `""` | GitHub OAuth credentials |
+| `NOTION_CLIENT_ID` / `NOTION_CLIENT_SECRET` | String | `""` | Notion OAuth credentials |
+| `JIRA_CLIENT_ID` / `JIRA_CLIENT_SECRET` | String | `""` | Jira OAuth credentials |
+| `CLICKUP_CLIENT_ID` / `CLICKUP_CLIENT_SECRET` | String | `""` | ClickUp OAuth credentials |
 
 ---
 
@@ -241,14 +287,17 @@ cp .env.example .env
 
 ### Prerequisites
 - **Node.js**: v20 or v22 LTS
-- **Docker**: For running PostgreSQL, MongoDB, and Qdrant locally
+- **Docker**: For running PostgreSQL (`docker-compose.yml`)
+- **MongoDB** & **Qdrant**: Local instances or hosted URLs configured in `.env`
 
-### 1. Start Infrastructure (Docker Compose)
-Launch PostgreSQL, MongoDB, and Qdrant in the background:
+### 1. Start PostgreSQL (Docker Compose)
+Launch PostgreSQL in the background:
 
 ```bash
 docker compose up -d
 ```
+
+Ensure MongoDB (`MONGODB_URL`) and Qdrant (`QDRANT_URL`) are also running and reachable.
 
 ### 2. Install Dependencies
 ```bash
@@ -256,7 +305,7 @@ npm install
 ```
 
 ### 3. Configure Database & Prisma
-Run Prisma migrations and generate the Prisma Client:
+Run Prisma migrations, generate the Prisma Client, and optionally seed data:
 
 ```bash
 # Run database migrations
@@ -264,6 +313,9 @@ npm run prisma:migrate
 
 # Generate Prisma Client
 npm run prisma:generate
+
+# (Optional) Seed database
+npm run db:seed
 
 # (Optional) Open Prisma Studio database GUI
 npm run prisma:studio
@@ -293,6 +345,9 @@ npm run build
 
 # Start production server
 npm run start
+
+# Ingest Indian legal knowledge corpus
+npm run legal:ingest
 ```
 
 ---
@@ -303,7 +358,8 @@ npm run start
 AI-Matrix-backend/
 ├── prisma/
 │   ├── migrations/               # PostgreSQL schema migrations
-│   └── schema.prisma             # Authoritative Prisma schema (Crawlers & Connectors)
+│   ├── schema.prisma             # Authoritative Prisma schema (Agents, KBs, Skills, Crawlers, Connectors, Legal)
+│   └── seed.ts                   # Database seed script
 ├── src/
 │   ├── app.ts                    # Fastify application factory, plugins, CORS & Swagger
 │   ├── server.ts                 # Server entry point & graceful shutdown hooks
@@ -320,31 +376,40 @@ AI-Matrix-backend/
 │   ├── middleware/
 │   │   ├── auth.ts               # Clerk authentication & workspace verification
 │   │   └── notFound.ts           # 404 handler
-│   ├── models/                   # Mongoose models (ChatThread, ConnectorExecutionLog)
+│   ├── models/                   # Mongoose models (AgentRun, ChatThread, ConnectorExecutionLog,
+│   │                             # LangGraphCheckpoint, LegalRawDocument, LongTermMemory)
 │   ├── modules/                  # Feature domain modules
-│   │   ├── adapters/             # Native (Gmail, Slack, GitHub) & MCP adapters
-│   │   ├── agents/               # Agent connector bindings & tool resolution
-│   │   ├── chat/                 # Conversational RAG agent, LangChain & context window
+│   │   ├── adapters/             # Native (Slack, Gmail, GitHub, Notion, Jira, ClickUp), REST & MCP adapters
+│   │   ├── agents/               # Configurable agent lifecycle, versioning & connector bindings
+│   │   ├── approvals/            # HITL approval management
+│   │   ├── capabilities/         # Agent capability resolution
+│   │   ├── chat/                 # Conversational RAG agent & SSE streaming
 │   │   ├── connections/          # Workspace connections lifecycle & operations
 │   │   ├── connectors/           # Connector catalog registry & metadata
 │   │   ├── crawl-runs/           # Crawl run progress tracking & page logs
 │   │   ├── crawlers/             # Crawler CRUD & execution triggers
 │   │   ├── execution/            # Unified tool execution engine & rate limiter
+│   │   ├── knowledge/            # Tenant-isolated knowledge bases & document ingestion
+│   │   ├── legal-research/       # LangGraph Indian legal research & ingestion pipeline
 │   │   ├── mcp/                  # MCP discovery, transport manager & runtime
-│   │   └── search/               # Semantic vector search service & controller
+│   │   ├── memory/               # Cross-thread long-term memory service
+│   │   ├── observability/        # Agent run tracing & inspection
+│   │   ├── runtime/              # LangGraph builder, caching & MongoDB checkpointing
+│   │   ├── search/               # Semantic vector search service & controller
+│   │   └── skills/               # Custom skills lifecycle & dry-run testing
 │   ├── routes/                   # Fastify route registrations (mounted under /api)
-│   ├── services/                 # Core ingestion & vector services (Sitemap, Fetcher,
-│   │                             # ContentExtractor, Chunking, Embedding, Qdrant, Storage)
-│   ├── tools/                    # LangChain tools (vectorKnowledgeBaseTool)
+│   ├── services/                 # Core services (Sitemap, Fetcher, ContentExtractor, Chunking,
+│   │                             # Embedding, Qdrant, Storage, ModelFactory, WebSearch, Brandfetch)
+│   ├── tools/                    # LangChain tools
 │   ├── types/                    # Shared TypeScript interfaces & DTOs
 │   └── utils/                    # Utility functions (hashing, progress, schema converter)
 ├── tests/
 │   ├── integration/              # API and subsystem integration tests
-│   └── unit/                     # Unit tests for services, vault, and utilities
-├── docker-compose.yml            # Local PostgreSQL, MongoDB, and Qdrant containers
+│   └── unit/                     # Unit tests for runtime, services, vault, and utilities
+├── docker-compose.yml            # Local PostgreSQL container
 ├── package.json                  # Dependencies, scripts, and package metadata
 ├── tsconfig.json                 # TypeScript compiler configuration
-└── PRD.md                        # Product Requirements Document for AI Matrix Backend
+└── .env.example                  # Sample environment configuration
 ```
 
 ---

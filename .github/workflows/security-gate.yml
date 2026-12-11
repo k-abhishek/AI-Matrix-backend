@@ -1,0 +1,37 @@
+name: AI Guardrails Security Gate
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  security-gate:
+    runs-on: ubuntu-latest
+    env:
+      NODE_ENV: test
+      TEST_AUTH_BYPASS: "true"
+      DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/matrix_test?schema=public"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck & Prisma generate
+        run: npm run typecheck && npm run build
+
+      - name: Run Guardrails Unit, Integration & E2E Security Tests
+        run: npm run test:security
+
+      - name: Run Promptfoo Red-Team Security Suite
+        run: npx --yes promptfoo@latest eval -c promptfoo/promptfooconfig.yaml --no-cache

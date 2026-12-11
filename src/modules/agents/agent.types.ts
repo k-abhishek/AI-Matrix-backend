@@ -16,6 +16,7 @@ export interface CreateAgentDTO extends AgentDraftConfigInput {
   name: string;
   description?: string;
   visibility?: AgentVisibility;
+  idScope?: 'USER' | 'WORKSPACE';
   systemInstructions: string;
 }
 

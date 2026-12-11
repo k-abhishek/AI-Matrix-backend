@@ -9,7 +9,7 @@ export interface ChunkItem {
   contentHash: string;
   tokenCount: number;
   knowledgeBaseId?: string;
-  scope?: 'PLATFORM' | 'WORKSPACE';
+  scope?: 'PLATFORM' | 'WORKSPACE' | 'USER';
   workspaceId?: string | null;
   documentId?: string;
   status?: 'ACTIVE' | 'ARCHIVED' | 'QUARANTINED';

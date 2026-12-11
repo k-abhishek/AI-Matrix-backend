@@ -58,6 +58,11 @@ const idParamSchema = {
  */
 const crawlerRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.addHook('preHandler', requireAuth);
+  fastify.addHook('onSend', async (_req, reply, payload) => {
+    reply.header('Deprecation', 'true');
+    reply.header('X-Deprecated-Message', 'Use /api/knowledge-bases/crawl and /api/knowledge-bases/:kbId/crawl/* instead.');
+    return payload;
+  });
   /**
    * POST /api/crawlers
    * Register a new website crawler configuration.

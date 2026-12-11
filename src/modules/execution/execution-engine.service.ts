@@ -8,6 +8,7 @@ import nativeAdapterRegistry from '../adapters/native/native-adapter.registry';
 import authManager from '../connections/auth.manager';
 import { AppError, ForbiddenError, NotFoundError } from '../../lib/errors';
 import logger from '../../lib/logger';
+import toolAuthorizationService from '../guardrails/authorization/tool-authorization.service';
 
 export interface UnifiedExecutionRequest {
   connectionId: string;
@@ -93,12 +94,31 @@ export class ExecutionEngineService {
 
     const toolRecord = connection.tools[0];
 
+    // 1c. Centralized server-side guardrails & argument authorization
+    const authDecision = await toolAuthorizationService.authorizeToolExecution({
+      workspaceId,
+      userId: request.userId,
+      orgRole: request.orgRole,
+      agentId: request.agentId,
+      connectionId,
+      toolName,
+      parameters: parameters || {},
+      requiresApproval: Boolean(toolRecord?.requiresApproval),
+      approvalConfirmed: request.approvalConfirmed,
+    });
+
+    if (!authDecision.authorized && !authDecision.requiresApproval) {
+      throw new ForbiddenError(
+        authDecision.reason || `Tool '${toolName}' execution blocked by security guardrails`
+      );
+    }
+
     // 2. Rate limiting check (sliding window)
     const rateLimitKey = `${connectionId}:${toolName}`;
     this.checkRateLimit(rateLimitKey, toolRecord?.rateLimitPerMin || this.defaultMaxCallsPerMinute);
 
     // 3. Human-in-the-Loop (HITL) approval gate
-    if (toolRecord?.requiresApproval && !request.approvalConfirmed) {
+    if ((toolRecord?.requiresApproval || authDecision.requiresApproval) && !request.approvalConfirmed) {
       const approvalToken = crypto.randomUUID();
       this.pruneExpiredApprovals();
       this.pendingApprovals.set(approvalToken, {

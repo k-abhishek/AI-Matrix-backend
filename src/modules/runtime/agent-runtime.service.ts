@@ -19,7 +19,12 @@ import approvalService, { ResolveApprovalDecision } from '../approvals/approval.
 import { AgentRun, AgentExecutionEvent } from '../../models/AgentRun';
 import { IChatCitation, IChatMessage, IChatStep, IToolCall } from '../../models/ChatThread';
 import contextWindowService from '../../services/contextWindow.service';
-import { indianLegalResearchTool, vectorKnowledgeBaseTool, webSearchTool } from '../../tools';
+import {
+  createVectorKnowledgeBaseTool,
+  indianLegalResearchTool,
+  vectorKnowledgeBaseTool,
+  webSearchTool,
+} from '../../tools';
 import agentToolResolverService, {
   ActiveConnectionSummary,
   ApprovalRequiredEvent,
@@ -300,6 +305,11 @@ export class AgentRuntimeService {
           ),
           maxIterations: version.maxIterations,
           workspaceId: ctx.workspaceId,
+          userId: ctx.userId,
+          orgRole: ctx.orgRole,
+          agentId: input.agentId,
+          runId,
+          chatId,
           knowledgeBaseIds,
           skills,
           tools: allRuntimeTools,
@@ -679,11 +689,16 @@ export class AgentRuntimeService {
         ),
         maxIterations: 15,
         workspaceId: ctx.workspaceId,
+        userId: ctx.userId,
+        orgRole: ctx.orgRole,
+        agentId: 'default-assistant',
+        runId: params.runId,
+        chatId: params.chatId,
         knowledgeBaseIds: [],
         skills: [],
         tools: [
           ...connectorResolved.tools,
-          vectorKnowledgeBaseTool,
+          createVectorKnowledgeBaseTool(ctx.workspaceId),
           webSearchTool,
           indianLegalResearchTool,
         ],
@@ -839,6 +854,11 @@ export class AgentRuntimeService {
       ),
       maxIterations: version.maxIterations,
       workspaceId: ctx.workspaceId,
+      userId: ctx.userId,
+      orgRole: ctx.orgRole,
+      agentId: params.agentId,
+      runId: params.runId,
+      chatId: params.chatId,
       knowledgeBaseIds,
       skills,
       tools: [...grantedTools.map((t) => t.langchainTool), ...extraConnectorTools],

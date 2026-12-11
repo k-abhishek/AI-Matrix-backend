@@ -8,6 +8,8 @@ import chunkingService from './chunking.service';
 import embeddingService from './embedding.service';
 import qdrantService from './qdrant.service';
 import storageService from './storage.service';
+import knowledgeIngestionService from '../modules/knowledge/knowledge-ingestion.service';
+import indexOutboxWorker from '../modules/knowledge/index-outbox.worker';
 import { hashContent, sanitizeCollectionName } from '../utils/hashing';
 import { StorageBudgetExceededError } from '../lib/errors';
 import env from '../config/env';
@@ -160,17 +162,52 @@ export class CrawlService {
     let finalErrorMessage: string | null = null;
 
     try {
+      let kmsContext: { workspaceId: string; userId: string; isOrganization: boolean; orgRole?: string } | undefined;
+      let kmsSourceId: string | undefined;
+      if (crawler.knowledgeBaseId) {
+        const linkedKb = await prisma.knowledgeBase.findUnique({
+          where: { id: crawler.knowledgeBaseId },
+          select: { id: true, workspaceId: true, ownerUserId: true, scope: true, status: true },
+        });
+        if (linkedKb && linkedKb.status === 'ACTIVE') {
+          const wsId = linkedKb.workspaceId || crawler.workspaceId || 'platform';
+          kmsContext = {
+            workspaceId: wsId,
+            userId: linkedKb.ownerUserId,
+            isOrganization: Boolean(linkedKb.workspaceId && linkedKb.workspaceId !== linkedKb.ownerUserId),
+            orgRole: 'org:admin',
+          };
+          const source = await knowledgeIngestionService.ensureCrawlerSource({
+            crawlerId: crawler.id,
+            knowledgeBaseId: linkedKb.id,
+            workspaceId: linkedKb.scope === 'PLATFORM' ? null : wsId,
+            ownerUserId: linkedKb.ownerUserId,
+            name: crawler.name,
+            uri: crawler.baseUrl,
+          });
+          kmsSourceId = source.id;
+        }
+      }
+
       const collectionName = sanitizeCollectionName(crawler.name);
       await qdrantService.ensureCollection(collectionName);
 
-      logger.info(`Parsing sitemap: ${crawler.sitemapUrl}`, { crawlerId, crawlRunId });
-      const sitemapEntries = await sitemapService.fetchAndParse(crawler.sitemapUrl, {
-        allowedHosts: crawler.allowedHosts,
-        includePatterns: crawler.includePatterns,
-        excludePatterns: crawler.excludePatterns,
-        maxPages,
-        timeoutMs,
-      });
+      logger.info(`Parsing sitemap: ${settings.sitemapXml ? 'inline XML' : crawler.sitemapUrl}`, { crawlerId, crawlRunId });
+      const sitemapEntries = settings.sitemapXml
+        ? await sitemapService.parseXmlString(String(settings.sitemapXml), {
+            allowedHosts: crawler.allowedHosts,
+            includePatterns: crawler.includePatterns,
+            excludePatterns: crawler.excludePatterns,
+            maxPages,
+            timeoutMs,
+          })
+        : await sitemapService.fetchAndParse(crawler.sitemapUrl, {
+            allowedHosts: crawler.allowedHosts,
+            includePatterns: crawler.includePatterns,
+            excludePatterns: crawler.excludePatterns,
+            maxPages,
+            timeoutMs,
+          });
 
       discoveredPages = sitemapEntries.length;
       logger.info(`Discovered ${discoveredPages} eligible URLs from sitemap`, { crawlerId, crawlRunId });
@@ -225,6 +262,8 @@ export class CrawlService {
             delayMs,
             maxResponseBytes,
             signal,
+            kmsContext,
+            kmsSourceId,
             onSuccess: (meta) => {
               fetchedPages++;
               cleanedPages += meta.isNewOrUpdated ? 1 : 0;
@@ -312,6 +351,12 @@ export class CrawlService {
         data: { isRunning: false },
       });
 
+      if (crawler.knowledgeBaseId) {
+        indexOutboxWorker.tick().catch((err) => {
+          logger.warn(`Post-crawl outbox tick warning: ${err.message}`);
+        });
+      }
+
       logger.info(
         `Crawl run ${crawlRunId} finished. Status: ${finalStatus}, Cleaned: ${cleanedPages}, Skipped: ${skippedPages}, Failed: ${failedPages}, Chunks: ${storedChunks}`
       );
@@ -328,6 +373,8 @@ export class CrawlService {
     delayMs: number;
     maxResponseBytes: number;
     signal: AbortSignal;
+    kmsContext?: { workspaceId: string; userId: string; isOrganization: boolean; orgRole?: string };
+    kmsSourceId?: string;
     onSuccess: (meta: {
       isNewOrUpdated: boolean;
       isSkipped: boolean;
@@ -347,6 +394,8 @@ export class CrawlService {
       delayMs,
       maxResponseBytes,
       signal,
+      kmsContext,
+      kmsSourceId,
       onSuccess,
       onFailure,
     } = params;
@@ -470,6 +519,33 @@ export class CrawlService {
         }
       );
 
+      let kmsContext: { workspaceId: string; userId: string; isOrganization: boolean; orgRole?: string } | undefined;
+      let kmsSourceId: string | undefined;
+      if (crawler.knowledgeBaseId) {
+        const linkedKb = await prisma.knowledgeBase.findUnique({
+          where: { id: crawler.knowledgeBaseId },
+          select: { id: true, workspaceId: true, ownerUserId: true, scope: true, status: true },
+        });
+        if (linkedKb && linkedKb.status === 'ACTIVE') {
+          const wsId = linkedKb.workspaceId || crawler.workspaceId || 'platform';
+          kmsContext = {
+            workspaceId: wsId,
+            userId: linkedKb.ownerUserId,
+            isOrganization: Boolean(linkedKb.workspaceId && linkedKb.workspaceId !== linkedKb.ownerUserId),
+            orgRole: 'org:admin',
+          };
+          const source = await knowledgeIngestionService.ensureCrawlerSource({
+            crawlerId: crawler.id,
+            knowledgeBaseId: linkedKb.id,
+            workspaceId: linkedKb.scope === 'PLATFORM' ? null : wsId,
+            ownerUserId: linkedKb.ownerUserId,
+            name: crawler.name,
+            uri: crawler.baseUrl,
+          });
+          kmsSourceId = source.id;
+        }
+      }
+
       const collectionName = sanitizeCollectionName(crawler.name);
       await storageService.checkAndEnforceBudget(chunks, 0, collectionName);
       const estimatedBytes = storageService.estimateBatchBytes(chunks);
@@ -505,6 +581,25 @@ export class CrawlService {
           tokenCount: c.tokenCount,
         })),
       });
+
+      // Incremental KMS integration: dual-write crawled pages into centralized KnowledgeDocument/DocumentVersion/IndexOutbox
+      if (crawler.knowledgeBaseId && kmsContext) {
+        try {
+          await knowledgeIngestionService.ingestDocument(kmsContext, {
+            knowledgeBaseId: crawler.knowledgeBaseId,
+            sourceType: 'CRAWLER_PAGE',
+            sourceId: kmsSourceId,
+            sourceRefId: crawledPage.id,
+            title: extracted.title || extracted.canonicalUrl,
+            uri: extracted.canonicalUrl,
+            mimeType: 'text/html',
+            text: fetchResult.html,
+            metadata: { crawlerId: crawler.id, crawledPageId: crawledPage.id },
+          });
+        } catch (kmsErr: any) {
+          logger.warn(`Incremental KMS dual-write failed for page ${entryUrl}: ${kmsErr.message}`);
+        }
+      }
 
       await prisma.crawledPage.update({
         where: { id: crawledPage.id },

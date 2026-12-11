@@ -1,9 +1,12 @@
 import { FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
+import { getWorkspaceContext } from '../../middleware/auth';
 import crawlerService from './crawler.service';
 
 export const createCrawlerSchema = z.object({
   name: z.string().min(1, 'Name is required'),
+  description: z.string().max(1000).optional(),
+  knowledgeBaseId: z.string().min(1).optional(),
   sitemapUrl: z.string().url('sitemapUrl must be a valid URL'),
   baseUrl: z.string().url().optional(),
   allowedHosts: z.array(z.string()).optional(),
@@ -21,15 +24,17 @@ export const updateCrawlerSchema = createCrawlerSchema.partial();
 export class CrawlerController {
   async create(req: FastifyRequest, reply: FastifyReply) {
     const parsed = createCrawlerSchema.parse(req.body);
-    const crawler = await crawlerService.createCrawler(parsed);
+    const ctx = getWorkspaceContext(req);
+    const crawler = await crawlerService.createCrawler(parsed, ctx);
     return reply.status(201).send({
       success: true,
       data: crawler,
     });
   }
 
-  async getAll(_req: FastifyRequest, reply: FastifyReply) {
-    const crawlers = await crawlerService.getAllCrawlers();
+  async getAll(req: FastifyRequest, reply: FastifyReply) {
+    const ctx = getWorkspaceContext(req);
+    const crawlers = await crawlerService.getAllCrawlers(ctx);
     return reply.status(200).send({
       success: true,
       data: crawlers,

@@ -203,7 +203,7 @@ export class ConnectionController {
     reply: FastifyReply
   ) {
     const { id } = req.params;
-    const workspaceId = this.getWorkspaceId(req);
+    const { workspaceId, userId, orgRole } = getWorkspaceContext(req);
     const { toolName, parameters = {} } = req.body || {};
 
     if (!toolName) {
@@ -213,7 +213,14 @@ export class ConnectionController {
       });
     }
 
-    const result = await connectionService.executeTool(id, workspaceId, toolName, parameters);
+    const result = await connectionService.executeTool(
+      id,
+      workspaceId,
+      toolName,
+      parameters,
+      userId,
+      orgRole
+    );
     return reply.status(200).send({
       success: result.success,
       data: result,

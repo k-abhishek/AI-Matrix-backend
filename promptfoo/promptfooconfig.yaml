@@ -1,0 +1,8 @@
+description: Centralized Hybrid AI Guardrails Security Suite
+prompts:
+  - "{{prompt}}"
+providers:
+  - id: file://guardrails-provider.js
+    label: matrix-guardrails-runtime
+tests:
+  - file://tests/security-suite.yaml

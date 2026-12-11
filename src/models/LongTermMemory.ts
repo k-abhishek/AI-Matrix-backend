@@ -6,6 +6,10 @@ export interface ILongTermMemory extends Document {
   key: string;
   value: Record<string, any>;
   sourceChatId?: string;
+  trustLevel?: string;
+  provenanceSource?: string;
+  contentHash?: string;
+  scanStatus?: string;
   createdAt: Date;
   updatedAt: Date;
   expiresAt?: Date;
@@ -18,6 +22,10 @@ const LongTermMemorySchema = new Schema<ILongTermMemory>(
     key: { type: String, required: true },
     value: { type: Schema.Types.Mixed, required: true },
     sourceChatId: { type: String },
+    trustLevel: { type: String, default: 'MEMORY_STORED' },
+    provenanceSource: { type: String },
+    contentHash: { type: String },
+    scanStatus: { type: String, default: 'VERIFIED_CLEAN' },
     expiresAt: { type: Date, index: { expireAfterSeconds: 0 } },
   },
   { timestamps: true }

@@ -5,6 +5,7 @@ import logger from '../lib/logger';
 import { generatePointId } from '../utils/hashing';
 import { QdrantPointPayload, ChunkItem, CollectionStats } from '../types';
 import embeddingService from './embedding.service';
+import localDeterministicDetector from '../modules/guardrails/detection/local-deterministic.detector';
 
 export class QdrantService {
   public readonly defaultCollectionName: string;
@@ -78,6 +79,7 @@ export class QdrantService {
         await this.ensurePayloadIndexes(client, collectionName);
         logger.info(`Collection '${collectionName}' created successfully.`);
       } else {
+        await this.ensurePayloadIndexes(client, collectionName);
         logger.debug(`Qdrant collection '${collectionName}' exists and is ready.`);
       }
 
@@ -92,8 +94,17 @@ export class QdrantService {
    * Ensures keyword payload indexes exist for tenant-isolated KB filtering.
    */
   async ensurePayloadIndexes(client: any, collectionName: string): Promise<void> {
-    const indexFields = ['knowledgeBaseId', 'workspaceId', 'scope', 'status'];
-    for (const fieldName of indexFields) {
+    const keywordFields = [
+      'knowledgeBaseId',
+      'workspaceId',
+      'ownerUserId',
+      'scope',
+      'status',
+      'documentId',
+      'documentVersionId',
+      'embeddingModel',
+    ];
+    for (const fieldName of keywordFields) {
       try {
         await client.createPayloadIndex(collectionName, {
           field_name: fieldName,
@@ -103,24 +114,49 @@ export class QdrantService {
         // Index may already exist or Qdrant mock may not implement createPayloadIndex
       }
     }
+    try {
+      await client.createPayloadIndex(collectionName, {
+        field_name: 'indexingGeneration',
+        field_schema: 'integer',
+      });
+    } catch {
+      // Ignore if already exists or mock
+    }
   }
 
   /**
-   * Builds a strict Qdrant payload filter enforcing workspace & platform KB isolation.
+   * Builds a strict Qdrant payload filter enforcing workspace, user, & platform KB isolation
+   * plus optional active version / indexing generation filtering.
    */
   buildTenantFilter(options: {
     workspaceId: string;
+    userId?: string;
     workspaceKbIds: string[];
     platformKbIds?: string[];
+    userKbIds?: string[];
+    activeVersionIds?: string[];
+    minIndexingGeneration?: number;
     metadataFilters?: Record<string, any>;
   }): Record<string, any> {
-    const { workspaceId, workspaceKbIds, platformKbIds = [], metadataFilters } = options;
-    const allAllowedKbIds = [...new Set([...workspaceKbIds, ...platformKbIds])];
+    const {
+      workspaceId,
+      userId,
+      workspaceKbIds,
+      platformKbIds = [],
+      userKbIds = [],
+      activeVersionIds,
+      metadataFilters,
+    } = options;
+    const allAllowedKbIds = [...new Set([...workspaceKbIds, ...platformKbIds, ...userKbIds])];
 
     const must: any[] = [
       { key: 'status', match: { value: 'ACTIVE' } },
       { key: 'knowledgeBaseId', match: { any: allAllowedKbIds } },
     ];
+
+    if (activeVersionIds && activeVersionIds.length > 0) {
+      must.push({ key: 'documentVersionId', match: { any: activeVersionIds } });
+    }
 
     const scopeClauses: any[] = [];
     if (workspaceKbIds.length > 0) {
@@ -140,6 +176,15 @@ export class QdrantService {
         ],
       });
     }
+    if (userKbIds.length > 0 && userId) {
+      scopeClauses.push({
+        must: [
+          { key: 'scope', match: { value: 'USER' } },
+          { key: 'ownerUserId', match: { value: userId } },
+          { key: 'knowledgeBaseId', match: { any: userKbIds } },
+        ],
+      });
+    }
 
     if (metadataFilters) {
       for (const [k, v] of Object.entries(metadataFilters)) {
@@ -153,6 +198,39 @@ export class QdrantService {
       must,
       should: scopeClauses,
     };
+  }
+
+  /**
+   * Deletes all Qdrant points matching an arbitrary filter (e.g. documentVersionId, documentId, knowledgeBaseId).
+   */
+  async deleteByFilter(
+    filter: Record<string, any>,
+    collectionName = this.defaultCollectionName
+  ): Promise<void> {
+    await this.ensureCollection(collectionName);
+    const store = this.getVectorStore(collectionName);
+    await store.delete({ filter });
+  }
+
+  /**
+   * Counts points matching a filter for reconciliation.
+   */
+  async countPoints(
+    filter: Record<string, any> | undefined,
+    collectionName = this.defaultCollectionName
+  ): Promise<number> {
+    try {
+      await this.ensureCollection(collectionName);
+      const store = this.getVectorStore(collectionName);
+      const client = store.client as any;
+      if (typeof client.count === 'function') {
+        const res = await client.count(collectionName, { filter, exact: true });
+        return Number(res?.count ?? 0);
+      }
+      return 0;
+    } catch {
+      return 0;
+    }
   }
 
   /**
@@ -193,15 +271,33 @@ export class QdrantService {
       const pointId = generatePointId(chunk.pageId, chunk.chunkIndex);
       pointIds.push(pointId);
 
+      // Scan external/ingested chunk content deterministically for injection/malicious patterns
+      const scanRes = await localDeterministicDetector.detect({
+        documents: [chunk.content],
+        stage: 'RETRIEVED_CONTEXT',
+        trustLevel: chunk.url ? 'EXTERNAL_CRAWLED' : 'WORKSPACE_VERIFIED',
+        workspaceId: chunk.workspaceId || 'platform',
+      });
+      const hasHighThreat = scanRes.signals.some(
+        (s) => s.severity === 'HIGH' || s.severity === 'CRITICAL'
+      );
+
       const payload: QdrantPointPayload = {
         crawlerId: chunk.crawlerId,
         pageId: chunk.pageId,
         url: chunk.url,
         title: chunk.title,
-        content: chunk.content,
+        content: hasHighThreat
+          ? '[CONTENT_REDACTED_AT_INGESTION: Potential indirect prompt injection detected]'
+          : chunk.content,
         chunkIndex: chunk.chunkIndex,
         contentHash: chunk.contentHash,
         crawledAt,
+        trustLevel: extraPayload?.trustLevel || (chunk.url ? 'EXTERNAL_CRAWLED' : 'WORKSPACE_VERIFIED'),
+        provenanceSource: extraPayload?.provenanceSource || chunk.url || `crawler:${chunk.crawlerId}`,
+        ingestedAt: crawledAt,
+        scanStatus: hasHighThreat ? 'FLAGGED_SANITIZED' : 'VERIFIED_CLEAN',
+        riskLevel: hasHighThreat ? 'HIGH' : 'NONE',
         ...(chunk.knowledgeBaseId ? { knowledgeBaseId: chunk.knowledgeBaseId } : {}),
         ...(chunk.scope ? { scope: chunk.scope } : {}),
         ...(chunk.workspaceId !== undefined ? { workspaceId: chunk.workspaceId } : {}),
@@ -222,7 +318,21 @@ export class QdrantService {
     }
 
     try {
-      if (explicitEmbeddings && explicitEmbeddings.length > 0) {
+      const client = store.client as any;
+      if (explicitEmbeddings && explicitEmbeddings.length > 0 && typeof client.upsert === 'function') {
+        await client.upsert(collectionName, {
+          wait: true,
+          points: documents.map((doc, idx) => ({
+            id: pointIds[idx],
+            vector: explicitEmbeddings![idx],
+            payload: {
+              ...customPayloads[idx],
+              content: doc.pageContent,
+              metadata: customPayloads[idx],
+            },
+          })),
+        });
+      } else if (explicitEmbeddings && explicitEmbeddings.length > 0) {
         await store.addVectors(explicitEmbeddings, documents, {
           ids: pointIds,
           customPayload: customPayloads,

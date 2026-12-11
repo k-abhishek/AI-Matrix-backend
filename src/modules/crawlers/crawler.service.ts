@@ -4,15 +4,29 @@ import { sanitizeCollectionName } from '../../utils/hashing';
 import { NotFoundError, BadRequestError } from '../../lib/errors';
 import { Crawler } from '@prisma/client';
 import crawlService from '../../services/crawl.service';
+import sitemapService from '../../services/sitemap.service';
 import qdrantService from '../../services/qdrant.service';
 import storageService from '../../services/storage.service';
 import logger from '../../lib/logger';
+import prisma from '../../lib/prisma';
+import { WorkspaceContext } from '../../middleware/auth';
+import knowledgeBaseService from '../knowledge/knowledge-base.service';
+import knowledgeIngestionService from '../knowledge/knowledge-ingestion.service';
 import { CreateCrawlerDto, UpdateCrawlerDto, CrawlerMetricsResponse } from '../../types';
 
 export class CrawlerService {
   constructor(private repo: CrawlerRepository = crawlerRepository) {}
 
-  async createCrawler(dto: CreateCrawlerDto): Promise<Crawler> {
+  async createCrawler(
+    dto: Omit<CreateCrawlerDto, 'sitemapUrl'> & {
+      sitemapUrl?: string;
+      sitemapXml?: string;
+      knowledgeBaseId?: string;
+      description?: string;
+      autoStart?: boolean;
+    },
+    ctx?: WorkspaceContext
+  ): Promise<Crawler & { knowledgeBaseId: string | null; crawlRunId?: string }> {
     const targetCollection = sanitizeCollectionName(dto.name);
     const existingCrawlers = await this.repo.findAll();
     const conflict = existingCrawlers.find(
@@ -24,38 +38,132 @@ export class CrawlerService {
       );
     }
 
-    const parsedUrl = validateSafeUrl(dto.sitemapUrl);
-    const origin = parsedUrl.origin;
-    const hostname = parsedUrl.hostname;
+    if (!dto.sitemapUrl && !dto.sitemapXml?.trim()) {
+      throw new BadRequestError('Either sitemapUrl or sitemapXml must be provided');
+    }
 
-    const baseUrl = dto.baseUrl || origin;
-    const allowedHosts =
-      dto.allowedHosts && dto.allowedHosts.length > 0 ? dto.allowedHosts : [hostname];
+    let resolvedSitemapUrl = dto.sitemapUrl?.trim() || '';
+    let baseUrl = dto.baseUrl?.trim() || '';
+    let allowedHosts = dto.allowedHosts && dto.allowedHosts.length > 0 ? dto.allowedHosts : [];
 
-    const settings = {
+    if (resolvedSitemapUrl) {
+      const parsedUrl = validateSafeUrl(resolvedSitemapUrl);
+      if (!baseUrl) baseUrl = parsedUrl.origin;
+      if (allowedHosts.length === 0) allowedHosts = [parsedUrl.hostname];
+    } else if (dto.sitemapXml) {
+      const derivedOrigin = sitemapService.extractBaseUrlFromXml(dto.sitemapXml);
+      if (!baseUrl) {
+        if (!derivedOrigin) {
+          throw new BadRequestError('Could not extract a valid URL from sitemapXml; please provide baseUrl');
+        }
+        baseUrl = derivedOrigin;
+      }
+      const parsedBase = validateSafeUrl(baseUrl);
+      if (allowedHosts.length === 0) allowedHosts = [parsedBase.hostname];
+      resolvedSitemapUrl = `${parsedBase.origin}/sitemap.xml`;
+    }
+
+    const settings: Record<string, any> = {
       maxPages: dto.maxPages ?? 1000,
       maxConcurrency: dto.maxConcurrency ?? 3,
       requestTimeoutMs: dto.requestTimeoutMs ?? 15000,
       requestDelayMs: dto.requestDelayMs ?? 500,
+      ...(dto.sitemapXml ? { sitemapXml: dto.sitemapXml } : {}),
     };
+
+    let knowledgeBaseId: string | null = dto.knowledgeBaseId ?? null;
+    const workspaceId = ctx?.workspaceId || null;
+
+    if (!knowledgeBaseId && ctx?.workspaceId && ctx?.userId) {
+      const kb = await knowledgeBaseService.createKnowledgeBase(ctx, {
+        name: dto.name,
+        description: dto.description || `Website knowledge base crawled from ${baseUrl}`,
+        scope: 'WORKSPACE',
+      });
+      knowledgeBaseId = kb.id;
+    }
 
     const crawler = await this.repo.create({
       name: dto.name,
-      sitemapUrl: dto.sitemapUrl,
+      sitemapUrl: resolvedSitemapUrl,
       baseUrl,
       allowedHosts,
       includePatterns: dto.includePatterns || [],
       excludePatterns: dto.excludePatterns || [],
       settings,
       enabled: dto.enabled !== undefined ? dto.enabled : true,
+      ...(workspaceId ? { workspaceId } : {}),
+      ...(knowledgeBaseId ? { knowledgeBase: { connect: { id: knowledgeBaseId } } } : {}),
     });
 
-    logger.info(`Crawler created: ${crawler.name} (${crawler.id})`);
-    return crawler;
+    if (knowledgeBaseId) {
+      await knowledgeIngestionService
+        .ensureCrawlerSource({
+          crawlerId: crawler.id,
+          knowledgeBaseId,
+          workspaceId,
+          ownerUserId: ctx?.userId || workspaceId || 'system',
+          name: crawler.name,
+          uri: crawler.baseUrl,
+        })
+        .catch((err) => {
+          logger.warn(`Failed to create KnowledgeSource for crawler ${crawler.id}: ${err.message}`);
+        });
+    }
+
+    let crawlRunId: string | undefined;
+    if (dto.autoStart) {
+      const started = await this.triggerCrawl(crawler.id, false);
+      crawlRunId = started.crawlRunId;
+    }
+
+    logger.info(`Crawler created: ${crawler.name} (${crawler.id}) -> KB=${knowledgeBaseId || 'none'}`);
+    return { ...crawler, ...(crawlRunId ? { crawlRunId } : {}) };
   }
 
-  async getAllCrawlers(): Promise<Crawler[]> {
-    return this.repo.findAll();
+  async getAllCrawlers(ctx?: WorkspaceContext): Promise<Crawler[]> {
+    const crawlers = await this.repo.findAll();
+    if (!ctx?.workspaceId) {
+      return crawlers;
+    }
+
+    // Auto-link any legacy unlinked crawlers in this workspace (or without workspaceId) to a matching KB
+    const result: Crawler[] = [];
+    for (const c of crawlers) {
+      if (c.workspaceId && c.workspaceId !== ctx.workspaceId && c.scope !== 'PLATFORM') {
+        continue;
+      }
+      if (!c.knowledgeBaseId && ctx.userId) {
+        try {
+          const kb = await knowledgeBaseService.createKnowledgeBase(ctx, {
+            name: c.name,
+            description: `Website knowledge base crawled from ${c.baseUrl}`,
+            scope: 'WORKSPACE',
+          });
+          const updated = await prisma.crawler.update({
+            where: { id: c.id },
+            data: {
+              knowledgeBaseId: kb.id,
+              workspaceId: c.workspaceId || ctx.workspaceId,
+            },
+          });
+          await knowledgeIngestionService.ensureCrawlerSource({
+            crawlerId: c.id,
+            knowledgeBaseId: kb.id,
+            workspaceId: updated.workspaceId,
+            ownerUserId: ctx.userId,
+            name: c.name,
+            uri: c.baseUrl,
+          });
+          result.push(updated);
+          continue;
+        } catch (err: any) {
+          logger.warn(`Auto-link KB failed for crawler ${c.id}: ${err.message}`);
+        }
+      }
+      result.push(c);
+    }
+    return result;
   }
 
   async getCrawlerById(id: string): Promise<Crawler> {

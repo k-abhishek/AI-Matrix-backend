@@ -3,6 +3,7 @@ import { Annotation, END, START, StateGraph } from '@langchain/langgraph';
 import { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import { HumanMessage, SystemMessage } from '@langchain/core/messages';
 import { BadRequestError } from '../../lib/errors';
+import toolAuthorizationService from '../guardrails/authorization/tool-authorization.service';
 
 export const WorkflowNodeSchema = z.object({
   id: z.string().min(1).max(64),
@@ -68,7 +69,8 @@ export class WorkflowSubgraphBuilder {
   compileSubgraph(
     rawDef: unknown,
     model: BaseChatModel,
-    toolMap: Map<string, (args: Record<string, any>) => Promise<string>>
+    toolMap: Map<string, (args: Record<string, any>) => Promise<string>>,
+    securityCtx?: { workspaceId?: string; userId?: string; agentId?: string }
   ) {
     const def = this.validateDefinition(rawDef);
     const graph = new StateGraph(SubgraphState);
@@ -97,9 +99,20 @@ export class WorkflowSubgraphBuilder {
 
         if (node.type === 'tool') {
           const fn = node.toolKey ? toolMap.get(node.toolKey) : undefined;
-          const res = fn
-            ? await fn({ input: state.input, previousOutput: state.output })
-            : `Tool '${node.toolKey}' not permitted in this workflow.`;
+          const args = { input: state.input, previousOutput: state.output };
+          const authDecision = await toolAuthorizationService.authorizeToolExecution({
+            workspaceId: securityCtx?.workspaceId || 'workflow-sandbox',
+            userId: securityCtx?.userId,
+            agentId: securityCtx?.agentId,
+            toolName: node.toolKey || 'unknown',
+            parameters: args,
+            allowedToolNames: new Set(toolMap.keys()),
+          });
+          const res = !authDecision.authorized
+            ? authDecision.reason || `Tool '${node.toolKey}' denied by security policy.`
+            : fn
+              ? await fn(args)
+              : `Tool '${node.toolKey}' not permitted in this workflow.`;
           return {
             output: res,
             context: { [node.id]: res },

@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import { createAgent, anthropicPromptCachingMiddleware } from "langchain";
-import { indianLegalResearchTool, vectorKnowledgeBaseTool, webSearchTool } from "../../tools";
+import { createVectorKnowledgeBaseTool, indianLegalResearchTool, vectorKnowledgeBaseTool, webSearchTool } from "../../tools";
 import prisma from "../../lib/prisma";
 import { BadRequestError, ForbiddenError, NotFoundError } from "../../lib/errors";
 import { WorkspaceContext } from "../../middleware/auth";
@@ -267,7 +267,10 @@ export class ChatService {
       logger.warn(`[ChatService] Could not resolve dynamic tools: ${err.message}`);
     }
 
-    const allTools = [...dynamicTools, vectorKnowledgeBaseTool, webSearchTool, indianLegalResearchTool];
+    const kbTool = input.workspaceId
+      ? createVectorKnowledgeBaseTool(input.workspaceId)
+      : vectorKnowledgeBaseTool;
+    const allTools = [...dynamicTools, kbTool, webSearchTool, indianLegalResearchTool];
     const systemPrompt = this.buildSystemPrompt(activeConnections);
 
     const agent = createAgent({
@@ -576,7 +579,10 @@ Use these tools whenever the user's request involves those services. If a tool r
       logger.warn(`[ChatService] Could not resolve dynamic tools: ${err.message}`);
     }
 
-    const allTools = [...dynamicTools, vectorKnowledgeBaseTool, webSearchTool, indianLegalResearchTool];
+    const kbTool = input.workspaceId
+      ? createVectorKnowledgeBaseTool(input.workspaceId)
+      : vectorKnowledgeBaseTool;
+    const allTools = [...dynamicTools, kbTool, webSearchTool, indianLegalResearchTool];
     const systemPrompt = this.buildSystemPrompt(activeConnections);
 
     const agent = createAgent({

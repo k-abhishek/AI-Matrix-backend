@@ -147,4 +147,48 @@ describe('AgentService Unit Tests (Step 1)', () => {
       BadRequestError
     );
   });
+
+  it('generates short user-scoped agent IDs (agt_usr_*) for PERSONAL agents and workspace-scoped (agt_ws_*) for WORKSPACE agents', async () => {
+    vi.mocked(prisma.agent.findUnique).mockResolvedValue(null);
+    const createdIds: string[] = [];
+
+    vi.mocked(prisma.$transaction).mockImplementation(async (cb: any) => {
+      const tx = {
+        agent: {
+          create: vi.fn().mockImplementation(async ({ data }: any) => {
+            createdIds.push(data.id);
+            return { ...data };
+          }),
+        },
+        agentVersion: {
+          create: vi.fn().mockResolvedValue({ id: 'ver-1', versionNumber: 1, status: 'DRAFT' }),
+        },
+      };
+      return cb(tx);
+    });
+
+    await service.createAgent(ownerCtx, {
+      name: 'Personal Bot',
+      visibility: 'PERSONAL',
+      systemInstructions: 'Help me.',
+    });
+
+    await service.createAgent(ownerCtx, {
+      name: 'Workspace Bot',
+      visibility: 'WORKSPACE',
+      systemInstructions: 'Help team.',
+    });
+
+    await service.createAgent(ownerCtx, {
+      name: 'Override Bot',
+      visibility: 'PERSONAL',
+      idScope: 'WORKSPACE',
+      systemInstructions: 'Override.',
+    });
+
+    expect(createdIds[0]).toMatch(/^agt_usr_[a-f0-9]{10}$/);
+    expect(createdIds[1]).toMatch(/^agt_ws_[a-f0-9]{10}$/);
+    expect(createdIds[2]).toMatch(/^agt_ws_[a-f0-9]{10}$/);
+    expect(new Set(createdIds).size).toBe(3);
+  });
 });

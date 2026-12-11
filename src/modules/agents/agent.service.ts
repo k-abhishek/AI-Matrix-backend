@@ -95,6 +95,33 @@ export class AgentService {
     }
   }
 
+  private async generateScopedAgentId(
+    ctx: WorkspaceContext,
+    idScope: 'USER' | 'WORKSPACE'
+  ): Promise<string> {
+    const prefix = idScope === 'USER' ? 'usr' : 'ws';
+    const scopeSource = idScope === 'USER' ? ctx.userId : ctx.workspaceId;
+    const scopeTag = crypto
+      .createHash('sha256')
+      .update(scopeSource || 'default')
+      .digest('hex')
+      .slice(0, 4);
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const randomSuffix = crypto.randomBytes(3).toString('hex');
+      const candidate = `agt_${prefix}_${scopeTag}${randomSuffix}`;
+      const existing = await prisma.agent.findUnique({
+        where: { id: candidate },
+        select: { id: true },
+      });
+      if (!existing) {
+        return candidate;
+      }
+    }
+
+    return `agt_${prefix}_${scopeTag}${crypto.randomBytes(4).toString('hex')}`;
+  }
+
   private async generateUniqueSlug(workspaceId: string, name: string): Promise<string> {
     const base = slugify(name);
     const existing = await prisma.agent.findUnique({
@@ -115,7 +142,11 @@ export class AgentService {
       throw new ForbiddenError('Workspace admin or editor role is required to create workspace-visible agents');
     }
 
-    const slug = await this.generateUniqueSlug(ctx.workspaceId, input.name);
+    const idScope = input.idScope ?? (visibility === 'WORKSPACE' ? 'WORKSPACE' : 'USER');
+    const [agentId, slug] = await Promise.all([
+      this.generateScopedAgentId(ctx, idScope),
+      this.generateUniqueSlug(ctx.workspaceId, input.name),
+    ]);
     const versionPayload = {
       systemInstructions: input.systemInstructions,
       provider: input.provider ?? null,
@@ -132,6 +163,7 @@ export class AgentService {
     return prisma.$transaction(async (tx) => {
       const agent = await tx.agent.create({
         data: {
+          id: agentId,
           workspaceId: ctx.workspaceId,
           createdByUserId: ctx.userId,
           ownerUserId: ctx.userId,

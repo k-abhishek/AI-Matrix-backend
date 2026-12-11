@@ -13,6 +13,13 @@ import { z } from 'zod';
 import { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import { BaseCheckpointSaver } from '@langchain/langgraph-checkpoint';
 import knowledgeRetrievalService from '../knowledge/knowledge-retrieval.service';
+import toolAuthorizationService from '../guardrails/authorization/tool-authorization.service';
+import {
+  createContextInspectionNode,
+  createInputInspectionNode,
+  createMemoryValidationNode,
+  createOutputValidationNode,
+} from '../guardrails/langgraph/security-nodes';
 
 export const CITATION_SYSTEM_INSTRUCTION =
   `\n\nWhen citing information from search_knowledge_base or web_search, place numeric citation markers at the end of each paragraph after the full stop using each result's index (e.g., "...end of the paragraph. [1]" or "...end of the paragraph. [1] [2]"). Do not place citation markers mid-sentence or before the full stop. Only cite indices returned by the tool and never invent URLs.`;
@@ -35,6 +42,14 @@ export const RuntimeAgentState = Annotation.Root({
     reducer: (_a, b) => b,
     default: () => ({}),
   }),
+  memoryContext: Annotation<string[]>({
+    reducer: (_a, b) => b,
+    default: () => [],
+  }),
+  inputBlocked: Annotation<boolean>({
+    reducer: (_a, b) => b,
+    default: () => false,
+  }),
 });
 
 export interface SkillMetadataEntry {
@@ -49,6 +64,12 @@ export interface BuildGraphConfig {
   systemInstructions: string;
   maxIterations: number;
   workspaceId: string;
+  userId?: string;
+  orgRole?: string;
+  agentId?: string;
+  runId?: string;
+  chatId?: string;
+  enableGuardrails?: boolean;
   knowledgeBaseIds: string[];
   skills: SkillMetadataEntry[];
   tools: any[];
@@ -83,6 +104,9 @@ export class GraphBuilderService {
           const results = await knowledgeRetrievalService.retrieve({
             query,
             workspaceId: config.workspaceId,
+            userId: config.userId,
+            orgRole: config.orgRole,
+            agentId: config.agentId,
             knowledgeBaseIds: config.knowledgeBaseIds,
             topK: limit,
           });
@@ -149,8 +173,29 @@ export class GraphBuilderService {
         : config.model;
 
     const toolMap = new Map(allTools.map((t) => [t.name, t]));
+    const securityCtx = {
+      workspaceId: config.workspaceId,
+      userId: config.userId,
+      orgRole: config.orgRole,
+      agentId: config.agentId,
+      runId: config.runId,
+      chatId: config.chatId,
+    };
+    const guardrailsEnabled = config.enableGuardrails !== false;
 
     const graph = new StateGraph(RuntimeAgentState)
+      .addNode(
+        'input_guardrail',
+        guardrailsEnabled
+          ? createInputInspectionNode(securityCtx)
+          : async () => ({})
+      )
+      .addNode(
+        'memory_guardrail',
+        guardrailsEnabled
+          ? createMemoryValidationNode(securityCtx)
+          : async () => ({})
+      )
       .addNode('agent_llm', async (state, runnableConfig) => {
         if (state.iterationCount >= config.maxIterations) {
           return {
@@ -176,24 +221,48 @@ export class GraphBuilderService {
         const lastMsg = state.messages.at(-1) as AIMessage;
         const toolCalls = lastMsg?.tool_calls ?? [];
         const verifiedArgsMap: Record<string, Record<string, any>> = {};
+        const deniedMessages: ToolMessage[] = [];
+        const authorizedCalls: any[] = [];
 
         for (const tc of toolCalls) {
           if (!allowedToolNames.has(tc.name)) {
-            return new Command({
-              goto: 'agent_llm',
-              update: {
-                messages: [
-                  new ToolMessage({
-                    tool_call_id: tc.id || 'unknown',
-                    name: tc.name,
-                    content: `Permission denied: tool '${tc.name}' is not granted to this agent.`,
-                  }),
-                ],
-              },
-            });
+            deniedMessages.push(
+              new ToolMessage({
+                tool_call_id: tc.id || 'unknown',
+                name: tc.name,
+                content: `Permission denied: tool '${tc.name}' is not granted to this agent.`,
+              })
+            );
+            continue;
           }
 
-          if (config.approvalRequiredTools.has(tc.name)) {
+          // Centralized server-side tool authorization (workspace, agent, args, policy)
+          const authDecision = await toolAuthorizationService.authorizeToolExecution({
+            workspaceId: config.workspaceId,
+            userId: config.userId,
+            orgRole: config.orgRole,
+            agentId: config.agentId,
+            runId: config.runId,
+            chatId: config.chatId,
+            toolName: tc.name,
+            parameters: tc.args || {},
+            allowedToolNames,
+            requiresApproval: config.approvalRequiredTools.has(tc.name),
+            approvalConfirmed: false,
+          });
+
+          if (!authDecision.authorized && !authDecision.requiresApproval) {
+            deniedMessages.push(
+              new ToolMessage({
+                tool_call_id: tc.id || 'unknown',
+                name: tc.name,
+                content: authDecision.reason || `Authorization denied for tool '${tc.name}'.`,
+              })
+            );
+            continue;
+          }
+
+          if (config.approvalRequiredTools.has(tc.name) || authDecision.requiresApproval) {
             const approvalId = await config.onApprovalInterrupt?.({
               toolName: tc.name,
               args: tc.args || {},
@@ -211,18 +280,14 @@ export class GraphBuilderService {
             } | undefined;
 
             if (!decision?.approved) {
-              return new Command({
-                goto: 'agent_llm',
-                update: {
-                  messages: [
-                    new ToolMessage({
-                      tool_call_id: tc.id || 'unknown',
-                      name: tc.name,
-                      content: `Tool '${tc.name}' execution was rejected by the user.`,
-                    }),
-                  ],
-                },
-              });
+              deniedMessages.push(
+                new ToolMessage({
+                  tool_call_id: tc.id || 'unknown',
+                  name: tc.name,
+                  content: `Tool '${tc.name}' execution was rejected by the user.`,
+                })
+              );
+              continue;
             }
 
             const resolvedApprovalId = decision.approvalId || approvalId;
@@ -239,6 +304,25 @@ export class GraphBuilderService {
               verifiedArgsMap[tc.id] = decision.effectiveParameters;
             }
           }
+
+          authorizedCalls.push(tc);
+        }
+
+        // If every tool call was denied/rejected, return ToolMessages directly to agent_llm
+        if (authorizedCalls.length === 0) {
+          return new Command({
+            goto: 'agent_llm',
+            update: {
+              messages: deniedMessages,
+            },
+          });
+        }
+
+        // Persist denied call IDs in approvedToolArgs sentinel so tool_executor skips them
+        for (const dm of deniedMessages) {
+          if (dm.tool_call_id) {
+            verifiedArgsMap[`__denied__${dm.tool_call_id}`] = { __deniedReason: dm.content };
+          }
         }
 
         return new Command({
@@ -253,13 +337,25 @@ export class GraphBuilderService {
         const turnCitationUrls = [...(state.citationUrls ?? [])];
 
         for (const tc of toolCalls) {
-          const targetTool = toolMap.get(tc.name);
-          if (!targetTool) {
+          const deniedEntry = tc.id ? state.approvedToolArgs?.[`__denied__${tc.id}`] : undefined;
+          if (deniedEntry) {
             toolMessages.push(
               new ToolMessage({
                 tool_call_id: tc.id || 'unknown',
                 name: tc.name,
-                content: `Tool '${tc.name}' not found.`,
+                content: String(deniedEntry.__deniedReason || `Permission denied for '${tc.name}'.`),
+              })
+            );
+            continue;
+          }
+
+          const targetTool = toolMap.get(tc.name);
+          if (!targetTool || !allowedToolNames.has(tc.name)) {
+            toolMessages.push(
+              new ToolMessage({
+                tool_call_id: tc.id || 'unknown',
+                name: tc.name,
+                content: `Tool '${tc.name}' not found or not permitted.`,
               })
             );
             continue;
@@ -308,12 +404,30 @@ export class GraphBuilderService {
 
         return { messages: toolMessages, citationUrls: turnCitationUrls };
       })
-      .addEdge(START, 'agent_llm')
+      .addNode(
+        'context_guardrail',
+        guardrailsEnabled
+          ? createContextInspectionNode(securityCtx)
+          : async () => ({})
+      )
+      .addNode(
+        'output_guardrail',
+        guardrailsEnabled
+          ? createOutputValidationNode(securityCtx)
+          : async () => ({})
+      )
+      .addEdge(START, 'input_guardrail')
+      .addConditionalEdges('input_guardrail', (state) =>
+        state.inputBlocked ? END : 'memory_guardrail'
+      )
+      .addEdge('memory_guardrail', 'agent_llm')
       .addConditionalEdges('agent_llm', (state) => {
         const lastMsg = state.messages.at(-1) as AIMessage;
-        return lastMsg?.tool_calls?.length ? 'tool_gate' : END;
+        return lastMsg?.tool_calls?.length ? 'tool_gate' : 'output_guardrail';
       })
-      .addEdge('tool_executor', 'agent_llm');
+      .addEdge('tool_executor', 'context_guardrail')
+      .addEdge('context_guardrail', 'agent_llm')
+      .addEdge('output_guardrail', END);
 
     return graph.compile(
       config.checkpointer ? { checkpointer: config.checkpointer } : undefined

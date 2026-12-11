@@ -1,9 +1,13 @@
 import crypto from 'crypto';
 import prisma from '../src/lib/prisma';
+import env from '../src/config/env';
 import { connectMongoDB, disconnectMongoDB } from '../src/lib/mongoose';
 import logger from '../src/lib/logger';
 import legalIngestionService from '../src/modules/legal-research/ingestion/legal-ingestion.service';
 import { INDIAN_LEGAL_BOOTSTRAP_DOCUMENTS } from '../src/modules/legal-research/ingestion/legal-bootstrap.data';
+import knowledgeIngestionService from '../src/modules/knowledge/knowledge-ingestion.service';
+import qdrantCollectionRegistry from '../src/modules/knowledge/qdrant-collection-registry.service';
+import indexOutboxWorker from '../src/modules/knowledge/index-outbox.worker';
 
 const SYSTEM_LEGAL_AGENT_ID = '00000000-0000-4000-8000-000000000101';
 const PLATFORM_LEGAL_KB_ID = '00000000-0000-4000-8000-000000000201';
@@ -49,14 +53,23 @@ const LEGAL_BUILTIN_TOOLS: Array<{ toolKey: string; description: string }> = [
 ];
 
 async function ensureLegalKnowledgeBaseAndToolGrants(agentId: string) {
+  const collectionSpec = qdrantCollectionRegistry.register({
+    embeddingModel: env.EMBEDDING_MODEL,
+    vectorDimension: env.QDRANT_VECTOR_SIZE,
+    vectorDistance: (env.QDRANT_DISTANCE as 'Cosine' | 'Euclid' | 'Dot') || 'Cosine',
+  });
+
   const kb = await prisma.knowledgeBase.upsert({
     where: { id: PLATFORM_LEGAL_KB_ID },
     update: {
       name: 'Indian Legal Knowledge Base',
       description:
-        'Canonical Indian statutory, constitutional, regulatory, and judicial knowledge base (PostgreSQL + MongoDB canonical storage, Qdrant retrieval index).',
-      qdrantCollection: 'legal_knowledge_base',
-      retrievalDefaults: { topK: 10, scoreThreshold: 0.35 },
+        'Canonical Indian statutory, constitutional, regulatory, and judicial knowledge base (PostgreSQL canonical storage, private R2/S3 object storage, shared Qdrant retrieval index).',
+      qdrantCollection: collectionSpec.collectionName,
+      embeddingModel: collectionSpec.embeddingModel,
+      vectorDimension: collectionSpec.vectorDimension,
+      vectorDistance: collectionSpec.vectorDistance,
+      retrievalDefaults: { topK: 10, scoreThreshold: 0.35, enableRerank: true },
       status: 'ACTIVE',
     },
     create: {
@@ -66,11 +79,28 @@ async function ensureLegalKnowledgeBaseAndToolGrants(agentId: string) {
       ownerUserId: 'system',
       name: 'Indian Legal Knowledge Base',
       description:
-        'Canonical Indian statutory, constitutional, regulatory, and judicial knowledge base (PostgreSQL + MongoDB canonical storage, Qdrant retrieval index).',
-      qdrantCollection: 'legal_knowledge_base',
-      retrievalDefaults: { topK: 10, scoreThreshold: 0.35 },
+        'Canonical Indian statutory, constitutional, regulatory, and judicial knowledge base (PostgreSQL canonical storage, private R2/S3 object storage, shared Qdrant retrieval index).',
+      qdrantCollection: collectionSpec.collectionName,
+      embeddingModel: collectionSpec.embeddingModel,
+      vectorDimension: collectionSpec.vectorDimension,
+      vectorDistance: collectionSpec.vectorDistance,
+      retrievalDefaults: { topK: 10, scoreThreshold: 0.35, enableRerank: true },
       status: 'ACTIVE',
     },
+  });
+
+  await prisma.knowledgeBaseMember.upsert({
+    where: {
+      knowledgeBaseId_userId: { knowledgeBaseId: kb.id, userId: 'system' },
+    },
+    create: {
+      knowledgeBaseId: kb.id,
+      workspaceId: null,
+      userId: 'system',
+      role: 'OWNER',
+      grantedByUserId: 'system',
+    },
+    update: { role: 'OWNER' },
   });
 
   const existingLink = await prisma.agentKnowledgeBase.findFirst({
@@ -87,6 +117,10 @@ async function ensureLegalKnowledgeBaseAndToolGrants(agentId: string) {
         agentId,
         knowledgeBaseId: kb.id,
         retrievalConfig: { topK: 10, scoreThreshold: 0.35 },
+        canRead: true,
+        canWrite: false,
+        priority: 10,
+        grantedByUserId: 'system',
         isEnabled: true,
       },
     });
@@ -95,6 +129,9 @@ async function ensureLegalKnowledgeBaseAndToolGrants(agentId: string) {
       where: { id: existingLink.id },
       data: {
         retrievalConfig: { topK: 10, scoreThreshold: 0.35 },
+        canRead: true,
+        canWrite: false,
+        priority: 10,
         isEnabled: true,
       },
     });
@@ -406,6 +443,7 @@ async function main() {
 
   let ingested = 0;
   let skipped = 0;
+  let kmsSynced = 0;
 
   for (const doc of INDIAN_LEGAL_BOOTSTRAP_DOCUMENTS) {
     const res = await legalIngestionService.ingestDocument(doc);
@@ -418,9 +456,58 @@ async function main() {
         `[INGESTED] ${doc.title} -> docId=${res.documentId}, provisions=${res.provisionsCount}, chunks=${res.indexedChunksCount}`
       );
     }
+
+    // Sync into centralized KMS (ObjectStorage + KnowledgeDocument + DocumentVersion + DocumentChunk + IndexOutbox)
+    try {
+      const contentHash = crypto.createHash('sha256').update(doc.rawText).digest('hex');
+      const kmsRes = await knowledgeIngestionService.ingestDocument(
+        {
+          workspaceId: 'platform',
+          userId: 'system',
+          isOrganization: false,
+        },
+        {
+          knowledgeBaseId: PLATFORM_LEGAL_KB_ID,
+          sourceType: 'API',
+          sourceRefId: res.documentId,
+          title: doc.title,
+          uri: doc.sourceUrl,
+          mimeType: 'text/plain',
+          text: doc.rawText,
+          idempotencyKey: `legal_bootstrap:${res.documentId}:${contentHash.slice(0, 16)}`,
+          metadata: {
+            legalDocumentId: res.documentId,
+            shortTitle: doc.shortTitle,
+            documentType: doc.documentType,
+            legalDomain: doc.legalDomain,
+            jurisdiction: doc.jurisdiction || 'IN',
+            state: doc.state,
+            actNumber: doc.actNumber,
+            sourceName: doc.sourceName,
+            sourceAuthorityTier: doc.sourceAuthorityTier,
+            officialSourceUrl: doc.sourceUrl,
+          },
+        }
+      );
+      if (!kmsRes.deduplicated) {
+        kmsSynced += 1;
+      }
+    } catch (kmsErr: any) {
+      logger.warn(`[KMS SYNC] Could not sync '${doc.title}' to centralized KMS: ${kmsErr.message}`);
+    }
   }
 
-  logger.info(`Legal KB bootstrap complete. Ingested=${ingested}, Skipped=${skipped}`);
+  // Process any newly queued outbox jobs if Qdrant & embedding provider are reachable
+  try {
+    const processedOutbox = await indexOutboxWorker.tick();
+    logger.info(`[OUTBOX] Processed ${processedOutbox} indexing outbox job(s)`);
+  } catch (outboxErr: any) {
+    logger.warn(`[OUTBOX] Outbox tick deferred to background worker: ${outboxErr.message}`);
+  }
+
+  logger.info(
+    `Legal KB bootstrap complete. Ingested=${ingested}, Skipped=${skipped}, KMSSynced=${kmsSynced}`
+  );
 }
 
 main()

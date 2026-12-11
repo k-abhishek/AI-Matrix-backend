@@ -66,10 +66,15 @@ describe('SearchService Unit Tests', () => {
     ];
 
     it('enforces default scoreThreshold of 0.5 and paginates results across collections', async () => {
+      vi.spyOn(prisma.knowledgeBase, 'findMany').mockResolvedValue([]);
+      vi.spyOn(prisma.crawler, 'findMany').mockResolvedValue([
+        { name: 'Company Docs' } as any,
+      ]);
       mockQdrantService.similaritySearchWithScoreAcrossCollections.mockResolvedValue(dummyDocs);
 
       const response = await searchService.search({
         query: 'crawlers and vectors',
+        workspaceId: 'ws-1',
         limit: 10,
         page: 1,
       });
@@ -77,6 +82,13 @@ describe('SearchService Unit Tests', () => {
       expect(mockQdrantService.similaritySearchWithScoreAcrossCollections).toHaveBeenCalledWith(
         'crawlers and vectors',
         100,
+        ['company_docs'],
+        {
+          should: [
+            { key: 'workspaceId', match: { value: 'ws-1' } },
+            { key: 'scope', match: { value: 'PLATFORM' } },
+          ],
+        },
       );
       expect(response.query).toBe('crawlers and vectors');
       expect(response.total).toBe(2);
@@ -112,10 +124,15 @@ describe('SearchService Unit Tests', () => {
     });
 
     it('handles pagination slicing correctly for page 2', async () => {
+      vi.spyOn(prisma.knowledgeBase, 'findMany').mockResolvedValue([]);
+      vi.spyOn(prisma.crawler, 'findMany').mockResolvedValue([
+        { name: 'Company Docs' } as any,
+      ]);
       mockQdrantService.similaritySearchWithScoreAcrossCollections.mockResolvedValue(dummyDocs);
 
       const response = await searchService.search({
         query: 'crawlers',
+        workspaceId: 'ws-1',
         limit: 1,
         page: 2,
       });
@@ -145,6 +162,7 @@ describe('SearchService Unit Tests', () => {
 
       const response = await searchService.search({
         query: 'crawlers',
+        workspaceId: 'ws-1',
         crawlerName: 'My Docs Site!',
         limit: 5,
       });
@@ -152,7 +170,12 @@ describe('SearchService Unit Tests', () => {
       expect(mockQdrantService.similaritySearchWithScore).toHaveBeenCalledWith(
         'crawlers',
         100,
-        undefined,
+        {
+          should: [
+            { key: 'workspaceId', match: { value: 'ws-1' } },
+            { key: 'scope', match: { value: 'PLATFORM' } },
+          ],
+        },
         'my_docs_site',
       );
       expect(response.total).toBe(2);
@@ -275,6 +298,12 @@ describe('SearchService Unit Tests', () => {
         'what is react?',
         100,
         ['company_docs'],
+        {
+          should: [
+            { key: 'workspaceId', match: { value: 'ws-1' } },
+            { key: 'scope', match: { value: 'PLATFORM' } },
+          ],
+        },
       );
       expect(response.results).toHaveLength(1);
       expect(response.results[0].source).toBe('company');

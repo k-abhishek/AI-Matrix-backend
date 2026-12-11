@@ -13,7 +13,9 @@
     "db:seed": "ts-node prisma/seed.ts",
     "legal:ingest": "ts-node src/modules/legal-research/scripts/ingest-legal-knowledge.ts",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:security": "vitest run guardrails",
+    "test:promptfoo": "npx promptfoo eval -c promptfoo/promptfooconfig.yaml --no-cache"
   },
   "prisma": {
     "seed": "ts-node prisma/seed.ts"

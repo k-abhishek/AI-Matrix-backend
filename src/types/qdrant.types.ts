@@ -1,3 +1,5 @@
+import { ProvenanceScanStatus, RiskLevel, TrustLevel } from './guardrails.types';
+
 export interface QdrantPointPayload {
   crawlerId: string;
   pageId: string;
@@ -8,10 +10,24 @@ export interface QdrantPointPayload {
   contentHash: string;
   crawledAt: string;
   knowledgeBaseId?: string;
-  scope?: 'PLATFORM' | 'WORKSPACE';
+  scope?: 'PLATFORM' | 'WORKSPACE' | 'USER';
   workspaceId?: string | null;
+  ownerUserId?: string | null;
   documentId?: string;
+  documentVersionId?: string;
+  chunkId?: string;
+  embeddingModel?: string;
+  indexingGeneration?: number;
+  pageNumber?: number;
+  slideNumber?: number;
+  sectionPath?: string;
+  heading?: string;
   status?: string;
+  trustLevel?: TrustLevel;
+  provenanceSource?: string;
+  ingestedAt?: string;
+  scanStatus?: ProvenanceScanStatus;
+  riskLevel?: RiskLevel;
   [key: string]: unknown;
 }
 

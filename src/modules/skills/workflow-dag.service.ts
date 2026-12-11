@@ -4,6 +4,8 @@ import { AIMessage, HumanMessage, SystemMessage } from '@langchain/core/messages
 import { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import { StructuredToolInterface } from '@langchain/core/tools';
 import { BadRequestError } from '../../lib/errors';
+import toolAuthorizationService from '../guardrails/authorization/tool-authorization.service';
+import guardrailsOrchestrator from '../guardrails/guardrails.orchestrator';
 
 export const MAX_WORKFLOW_NODES = 20;
 export const MAX_WORKFLOW_ITERATIONS = 10;
@@ -113,6 +115,9 @@ export class WorkflowDagService {
     deps: {
       model: BaseChatModel;
       toolsByKey: Map<string, StructuredToolInterface>;
+      workspaceId?: string;
+      userId?: string;
+      agentId?: string;
     }
   ) {
     const validation = this.validateDefinition(rawDef);
@@ -159,8 +164,37 @@ export class WorkflowDagService {
             };
           }
           const args = { ...(node.argsMapping || {}), query: state.input };
+          const authDecision = await toolAuthorizationService.authorizeToolExecution({
+            workspaceId: deps.workspaceId || 'workflow-sandbox',
+            userId: deps.userId,
+            agentId: deps.agentId,
+            toolName: node.toolKey || 'unknown',
+            parameters: args,
+            allowedToolNames: new Set(deps.toolsByKey.keys()),
+          });
+          if (!authDecision.authorized) {
+            const errText = authDecision.reason || `Tool '${node.toolKey}' denied by security policy.`;
+            return {
+              output: errText,
+              context: { [node.id]: { error: errText } },
+              stepsExecuted: state.stepsExecuted + 1,
+            };
+          }
           const toolRes = await tool.invoke(args);
-          const text = typeof toolRes === 'string' ? toolRes : JSON.stringify(toolRes);
+          const rawText = typeof toolRes === 'string' ? toolRes : JSON.stringify(toolRes);
+          const outScan = await guardrailsOrchestrator.evaluate({
+            documents: [rawText],
+            context: {
+              workspaceId: deps.workspaceId || 'workflow-sandbox',
+              userId: deps.userId,
+              agentId: deps.agentId,
+              stage: 'TOOL_OUTPUT',
+            },
+          });
+          const text =
+            outScan.action === 'BLOCK' || outScan.action === 'SANITIZE'
+              ? outScan.sanitizedText || '[CONTENT_REDACTED_BY_GUARDRAILS]'
+              : rawText;
           return {
             output: text,
             context: { [node.id]: text },

@@ -691,7 +691,9 @@ export class ConnectionService {
     connectionId: string,
     workspaceId: string,
     toolName: string,
-    parameters: Record<string, any>
+    parameters: Record<string, any>,
+    userId?: string,
+    orgRole?: string
   ) {
     await this.getConnectionById(connectionId, workspaceId);
     const executionEngineService = (await import('../execution/execution-engine.service')).default;
@@ -700,6 +702,8 @@ export class ConnectionService {
       workspaceId,
       toolName,
       parameters,
+      userId,
+      orgRole,
     });
   }
 

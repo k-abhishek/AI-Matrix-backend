@@ -185,10 +185,19 @@ export class SearchService {
     let scoredDocs: [Document, number][];
 
     if (targetCollection) {
+      if (!input.workspaceId) {
+        return [];
+      }
+      const tenantFilter = {
+        should: [
+          { key: 'workspaceId', match: { value: input.workspaceId } },
+          { key: 'scope', match: { value: 'PLATFORM' } },
+        ],
+      };
       scoredDocs = await this.qdrant.similaritySearchWithScore(
         trimmedQuery,
         fetchK,
-        undefined,
+        tenantFilter,
         targetCollection,
       );
     } else if (input.workspaceId) {
@@ -242,11 +251,18 @@ export class SearchService {
         const crawlerCollections = [
           ...new Set(unlinkedCrawlers.map((c) => sanitizeCollectionName(c.name))),
         ];
+        const crawlerTenantFilter = {
+          should: [
+            { key: 'workspaceId', match: { value: input.workspaceId } },
+            { key: 'scope', match: { value: 'PLATFORM' } },
+          ],
+        };
         searchPromises.push(
           this.qdrant.similaritySearchWithScoreAcrossCollections(
             trimmedQuery,
             fetchK,
             crawlerCollections,
+            crawlerTenantFilter,
           ),
         );
       }
@@ -271,10 +287,8 @@ export class SearchService {
         .sort(([, a], [, b]) => b - a)
         .slice(0, fetchK);
     } else {
-      scoredDocs = await this.qdrant.similaritySearchWithScoreAcrossCollections(
-        trimmedQuery,
-        fetchK,
-      );
+      // Fail closed: never search across all tenant collections without workspaceId
+      return [];
     }
 
     return scoredDocs

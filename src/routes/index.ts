@@ -14,6 +14,7 @@ import approvalRoutes from './approvalRoutes';
 import knowledgeRoutes from './knowledgeRoutes';
 import skillRoutes from './skillRoutes';
 import brandRoutes from './brandRoutes';
+import guardrailsRoutes from './guardrailsRoutes';
 
 const apiRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.get(
@@ -81,6 +82,7 @@ const apiRoutes: FastifyPluginAsync = async (fastify) => {
   await fastify.register(knowledgeRoutes, { prefix: '/knowledge-bases' });
   await fastify.register(skillRoutes, { prefix: '/skills' });
   await fastify.register(brandRoutes, { prefix: '/brands' });
+  await fastify.register(guardrailsRoutes, { prefix: '/guardrails' });
 };
 
 export default apiRoutes;

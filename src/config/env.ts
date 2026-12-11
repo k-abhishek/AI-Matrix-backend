@@ -72,6 +72,8 @@ const envSchema = z.object({
   EMBEDDING_MODEL: z.string().default(DEFAULT_CONFIG.EMBEDDING_MODEL),
   EMBEDDING_BATCH_SIZE: z.coerce.number().int().positive().default(DEFAULT_CONFIG.EMBEDDING_BATCH_SIZE),
   GOOGLE_API_KEY: z.string().optional().or(z.literal('')),
+  OPENROUTER_API_KEY: z.string().optional().or(z.literal('')),
+  OPENROUTER_BASE_URL: z.string().optional().default('https://openrouter.ai/api/v1'),
 
   // Agent & LLM
   AGENT_PROVIDER: z.enum(['google', 'groq', 'openai', 'anthropic', 'ollama', 'auto']).default('auto'),
@@ -105,6 +107,15 @@ const envSchema = z.object({
   // Chunking
   CHUNK_SIZE: z.coerce.number().int().positive().default(DEFAULT_CONFIG.CHUNK_SIZE),
   CHUNK_OVERLAP: z.coerce.number().int().min(0).default(DEFAULT_CONFIG.CHUNK_OVERLAP),
+
+  // Private Object Storage (R2 / S3-compatible)
+  OBJECT_STORAGE_PROVIDER: z.enum(['s3', 'r2', 'local']).default('local'),
+  S3_ENDPOINT: z.string().optional().default(''),
+  S3_REGION: z.string().optional().default('auto'),
+  S3_BUCKET: z.string().optional().default('kms-documents'),
+  S3_ACCESS_KEY_ID: z.string().optional().default(''),
+  S3_SECRET_ACCESS_KEY: z.string().optional().default(''),
+  LOCAL_OBJECT_STORAGE_DIR: z.string().optional().default('.kms-storage'),
 });
 
 export type Env = z.infer<typeof envSchema>;

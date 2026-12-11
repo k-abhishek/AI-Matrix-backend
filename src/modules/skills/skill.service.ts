@@ -9,6 +9,7 @@ import {
 import { WorkspaceContext, WORKSPACE_EDITOR_ROLES } from '../../middleware/auth';
 import modelFactoryService from '../../services/modelFactory.service';
 import { HumanMessage, SystemMessage } from '@langchain/core/messages';
+import guardrailsOrchestrator from '../guardrails/guardrails.orchestrator';
 
 export interface CreateSkillDTO {
   key: string;
@@ -289,6 +290,19 @@ export class SkillService {
     const version = skill.versions.find((v) => v.id === skill.activeVersionId) || skill.versions[0];
     if (!version) {
       throw new BadRequestError('Skill has no version to test');
+    }
+
+    const inputCheck = await guardrailsOrchestrator.evaluate({
+      userPrompt: testPrompt,
+      documents: [version.instructions],
+      context: {
+        workspaceId: ctx.workspaceId,
+        userId: ctx.userId,
+        stage: 'USER_INPUT',
+      },
+    });
+    if (!inputCheck.allowed) {
+      throw new ForbiddenError(inputCheck.reason || 'Skill test blocked by security guardrails');
     }
 
     const { model, provider, modelName } = modelFactoryService.createModel({

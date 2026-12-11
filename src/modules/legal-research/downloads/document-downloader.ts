@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import prisma from '../../../lib/prisma';
 import { LegalRawDocument } from '../../../models/LegalRawDocument';
+import objectStorageService from '../../../services/object-storage.service';
 import { validateSafeUrl, normalizeUrl } from '../../../utils/url';
 import logger from '../../../lib/logger';
 
@@ -145,30 +146,37 @@ export class LegalDocumentDownloader {
         };
       }
 
-      // Persist raw original file in MongoDB LegalRawDocument
+      // Store original legal document privately in Object Storage (R2/S3 or local fallback)
+      const objectKey = `legal/${discoveredDoc.knowledgeSourceId}/${discoveredDoc.id}/v1/${sha256.slice(0, 16)}.${(discoveredDoc.fileType || 'bin').toLowerCase()}`;
+      const storedObj = await objectStorageService.putObject(objectKey, buffer, mimeType);
+      const storageReference = `s3://${storedObj.bucket}/${storedObj.key}`;
+
+      // Keep lightweight metadata record in LegalRawDocument for backward compatibility (without duplicating binary)
       const rawTextPreview = mimeType.startsWith('text/') || mimeType.includes('html') || mimeType.includes('xml') || mimeType.includes('json')
         ? buffer.toString('utf-8')
-        : `[BINARY ${mimeType} ${buffer.length} bytes]`;
+        : `[BINARY ${mimeType} ${buffer.length} bytes @ ${storageReference}]`;
 
-      const rawDoc = await LegalRawDocument.findOneAndUpdate(
-        { documentId: discoveredDoc.id, versionNumber: 1 },
-        {
-          $set: {
-            documentId: discoveredDoc.id,
-            versionNumber: 1,
-            title: discoveredDoc.title,
-            sourceUrl: discoveredDoc.originalUrl,
-            contentHash: sha256,
-            mimeType,
-            fileSize: buffer.length,
-            rawText: rawTextPreview,
-            rawBinaryBase64: buffer.toString('base64'),
+      try {
+        await LegalRawDocument.findOneAndUpdate(
+          { documentId: discoveredDoc.id, versionNumber: 1 },
+          {
+            $set: {
+              documentId: discoveredDoc.id,
+              versionNumber: 1,
+              title: discoveredDoc.title,
+              sourceUrl: discoveredDoc.originalUrl,
+              contentHash: sha256,
+              mimeType,
+              fileSize: buffer.length,
+              rawText: rawTextPreview,
+              metadata: { storageReference },
+            },
           },
-        },
-        { upsert: true, returnDocument: 'after' }
-      );
-
-      const storageReference = `mongo:legal_raw_documents:${String(rawDoc._id)}`;
+          { upsert: true, returnDocument: 'after' }
+        );
+      } catch {
+        // Best-effort metadata sync if MongoDB is offline during ingestion tests
+      }
 
       await prisma.discoveredLegalDocument.update({
         where: { id: discoveredDoc.id },

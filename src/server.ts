@@ -4,6 +4,7 @@ import env from "./config/env";
 import logger from "./lib/logger";
 import notFoundHandler from "./middleware/notFound";
 import crawlService from "./services/crawl.service";
+import indexOutboxWorker from "./modules/knowledge/index-outbox.worker";
 import prisma from "./lib/prisma";
 import { connectMongoDB, disconnectMongoDB } from "./lib/mongoose";
 
@@ -16,6 +17,9 @@ import { connectMongoDB, disconnectMongoDB } from "./lib/mongoose";
   // Startup recovery: mark previously RUNNING crawl runs as INTERRUPTED
   await crawlService.recoverDanglingRuns();
 
+  // Start PostgreSQL transactional outbox worker for KMS indexing
+  indexOutboxWorker.start();
+
   // 404 handler for unmatched routes
   app.setNotFoundHandler(notFoundHandler);
 
@@ -23,6 +27,7 @@ import { connectMongoDB, disconnectMongoDB } from "./lib/mongoose";
   const shutdown = async (signal: string) => {
     logger.info(`Received ${signal}. Shutting down gracefully...`);
     try {
+      indexOutboxWorker.stop();
       await app.close();
       await prisma.$disconnect();
       await disconnectMongoDB();

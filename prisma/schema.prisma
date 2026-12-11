@@ -47,6 +47,7 @@ model Crawler {
   crawlRuns       CrawlRun[]
   crawledPages    CrawledPage[]
   knowledgeBase   KnowledgeBase? @relation(fields: [knowledgeBaseId], references: [id], onDelete: SetNull)
+  knowledgeSource KnowledgeSource?
 
   @@index([workspaceId])
   @@index([knowledgeBaseId])
@@ -537,25 +538,99 @@ model AgentApproval {
 enum KnowledgeScope {
   PLATFORM
   WORKSPACE
+  USER
 }
 
 enum KnowledgeBaseStatus {
   ACTIVE
   ARCHIVED
   QUARANTINED
+  DELETED
 }
 
 enum KnowledgeSourceType {
   CRAWLER_PAGE
   FILE
   TEXT
+  CRAWLER
+  URL
+  API
+}
+
+enum KnowledgeSourceStatus {
+  ACTIVE
+  PAUSED
+  DISABLED
+  ERROR
+}
+
+enum KnowledgeMemberRole {
+  OWNER
+  ADMIN
+  EDITOR
+  VIEWER
 }
 
 enum KnowledgeDocumentStatus {
+  PENDING
+  PROCESSING
   INDEXING
+  READY
   ACTIVE
   FAILED
   QUARANTINED
+  ARCHIVED
+  DELETED
+}
+
+enum DocumentVersionStatus {
+  PENDING
+  PROCESSING
+  INDEXING
+  READY
+  FAILED
+  QUARANTINED
+  SUPERSEDED
+  DELETED
+}
+
+enum DocumentAccessLevel {
+  READ
+  WRITE
+  ADMIN
+  DENY
+}
+
+enum KnowledgeTrustLevel {
+  PLATFORM_VERIFIED
+  WORKSPACE_VERIFIED
+  USER_UPLOADED
+  EXTERNAL_CRAWLED
+  UNTRUSTED
+}
+
+enum OutboxOperation {
+  UPSERT_VERSION
+  DELETE_VERSION
+  DELETE_DOCUMENT
+  DELETE_KB
+  REBUILD_COLLECTION
+}
+
+enum OutboxStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+  DEAD_LETTER
+}
+
+enum EmbeddingJobStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+  CANCELLED
 }
 
 enum SkillScope {
@@ -598,47 +673,272 @@ enum ConnectionScope {
 // ==========================================
 
 model KnowledgeBase {
-  id                String              @id @default(uuid())
-  scope             KnowledgeScope      @default(WORKSPACE)
-  workspaceId       String?
-  ownerUserId       String
-  name              String
-  description       String?
-  qdrantCollection  String
-  retrievalDefaults Json?
-  status            KnowledgeBaseStatus @default(ACTIVE)
-  createdAt         DateTime            @default(now())
-  updatedAt         DateTime            @updatedAt
+  id                 String              @id @default(uuid())
+  scope              KnowledgeScope      @default(WORKSPACE)
+  workspaceId        String?
+  ownerUserId        String
+  name               String
+  description        String?
+  qdrantCollection   String
+  embeddingModel     String              @default("gemini-embedding-001")
+  vectorDimension    Int                 @default(768)
+  vectorDistance     String              @default("Cosine")
+  indexingGeneration Int                 @default(1)
+  retrievalDefaults  Json?
+  status             KnowledgeBaseStatus @default(ACTIVE)
+  archivedAt         DateTime?
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
 
-  crawlers          Crawler[]
-  documents         KnowledgeDocument[]
-  agentLinks        AgentKnowledgeBase[]
+  crawlers           Crawler[]
+  sources            KnowledgeSource[]
+  documents          KnowledgeDocument[]
+  agentLinks         AgentKnowledgeBase[]
+  members            KnowledgeBaseMember[]
+  documentAccesses   DocumentAccess[]
+  embeddingJobs      EmbeddingJob[]
+  outboxEvents       IndexOutbox[]
 
   @@index([scope, status])
   @@index([workspaceId, status])
+  @@index([ownerUserId, scope])
   @@map("knowledge_bases")
 }
 
-model KnowledgeDocument {
-  id              String                  @id @default(uuid())
+model KnowledgeSource {
+  id              String                @id @default(uuid())
   knowledgeBaseId String
   workspaceId     String?
+  ownerUserId     String
   sourceType      KnowledgeSourceType
-  sourceRefId     String?
-  title           String
+  name            String
   uri             String?
-  contentHash     String
-  chunkCount      Int                     @default(0)
-  status          KnowledgeDocumentStatus @default(ACTIVE)
-  metadata        Json?
-  createdAt       DateTime                @default(now())
-  updatedAt       DateTime                @updatedAt
+  crawlerId       String?               @unique
+  config          Json?
+  status          KnowledgeSourceStatus @default(ACTIVE)
+  lastSyncedAt    DateTime?
+  lastError       String?
+  createdAt       DateTime              @default(now())
+  updatedAt       DateTime              @updatedAt
 
-  knowledgeBase   KnowledgeBase           @relation(fields: [knowledgeBaseId], references: [id], onDelete: Cascade)
+  knowledgeBase   KnowledgeBase         @relation(fields: [knowledgeBaseId], references: [id], onDelete: Cascade)
+  crawler         Crawler?              @relation(fields: [crawlerId], references: [id], onDelete: SetNull)
+  documents       KnowledgeDocument[]
 
   @@index([knowledgeBaseId, status])
   @@index([workspaceId])
+  @@map("knowledge_sources")
+}
+
+model KnowledgeBaseMember {
+  id              String              @id @default(uuid())
+  knowledgeBaseId String
+  workspaceId     String?
+  userId          String
+  role            KnowledgeMemberRole @default(VIEWER)
+  grantedByUserId String?
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+
+  knowledgeBase   KnowledgeBase       @relation(fields: [knowledgeBaseId], references: [id], onDelete: Cascade)
+
+  @@unique([knowledgeBaseId, userId])
+  @@index([userId, workspaceId])
+  @@index([knowledgeBaseId, role])
+  @@map("knowledge_base_members")
+}
+
+model KnowledgeDocument {
+  id                String                  @id @default(uuid())
+  knowledgeBaseId   String
+  sourceId          String?
+  workspaceId       String?
+  ownerUserId       String?
+  sourceType        KnowledgeSourceType
+  sourceRefId       String?
+  title             String
+  uri               String?
+  fileName          String?
+  mimeType          String?
+  fileSizeBytes     Int?
+  contentHash       String
+  activeVersionId   String?
+  chunkCount        Int                     @default(0)
+  status            KnowledgeDocumentStatus @default(ACTIVE)
+  trustLevel        KnowledgeTrustLevel     @default(WORKSPACE_VERIFIED)
+  provenance        Json?
+  quarantinedReason String?
+  metadata          Json?
+  deletedAt         DateTime?
+  createdAt         DateTime                @default(now())
+  updatedAt         DateTime                @updatedAt
+
+  knowledgeBase     KnowledgeBase           @relation(fields: [knowledgeBaseId], references: [id], onDelete: Cascade)
+  source            KnowledgeSource?        @relation(fields: [sourceId], references: [id], onDelete: SetNull)
+  versions          DocumentVersion[]
+  accessControls    DocumentAccess[]
+  securityScans     SecurityScan[]
+
+  @@index([knowledgeBaseId, status])
+  @@index([workspaceId, status])
+  @@index([sourceId])
+  @@index([contentHash])
   @@map("knowledge_documents")
+}
+
+model DocumentVersion {
+  id                 String                @id @default(uuid())
+  documentId         String
+  knowledgeBaseId    String
+  workspaceId        String?
+  versionNumber      Int
+  status             DocumentVersionStatus @default(PENDING)
+  contentHash        String
+  fileHash           String?
+  objectBucket       String?
+  objectKey          String?
+  mimeType           String?
+  fileSizeBytes      Int?
+  extractedText      String
+  extractedMetadata  Json?
+  chunkCount         Int                   @default(0)
+  embeddingModel     String                @default("gemini-embedding-001")
+  vectorDimension    Int                   @default(768)
+  indexingGeneration Int                   @default(1)
+  idempotencyKey     String?               @unique
+  errorMessage       String?
+  createdByUserId    String?
+  readyAt            DateTime?
+  createdAt          DateTime              @default(now())
+  updatedAt          DateTime              @updatedAt
+
+  document           KnowledgeDocument     @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  chunks             DocumentChunk[]
+  embeddingJobs      EmbeddingJob[]
+  outboxEvents       IndexOutbox[]
+  securityScans      SecurityScan[]
+
+  @@unique([documentId, versionNumber])
+  @@index([knowledgeBaseId, status])
+  @@index([workspaceId, status])
+  @@index([contentHash])
+  @@map("document_versions")
+}
+
+model DocumentChunk {
+  id                 String          @id @default(uuid())
+  documentVersionId  String
+  documentId         String
+  knowledgeBaseId    String
+  workspaceId        String?
+  chunkIndex         Int
+  content            String
+  contentHash        String
+  tokenCount         Int             @default(0)
+  qdrantPointId      String          @unique
+  pageNumber         Int?
+  slideNumber        Int?
+  sectionPath        String?
+  heading            String?
+  timestampStart     Float?
+  timestampEnd       Float?
+  metadata           Json?
+  embeddingModel     String          @default("gemini-embedding-001")
+  indexingGeneration Int             @default(1)
+  createdAt          DateTime        @default(now())
+  updatedAt          DateTime        @updatedAt
+
+  documentVersion    DocumentVersion @relation(fields: [documentVersionId], references: [id], onDelete: Cascade)
+
+  @@unique([documentVersionId, chunkIndex])
+  @@index([documentId])
+  @@index([knowledgeBaseId, workspaceId])
+  @@index([qdrantPointId])
+  @@map("document_chunks")
+}
+
+model DocumentAccess {
+  id              String              @id @default(uuid())
+  documentId      String
+  knowledgeBaseId String
+  workspaceId     String?
+  subjectType     String              // USER | ROLE | AGENT
+  subjectId       String
+  accessLevel     DocumentAccessLevel @default(READ)
+  grantedByUserId String?
+  expiresAt       DateTime?
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+
+  document        KnowledgeDocument   @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  knowledgeBase   KnowledgeBase       @relation(fields: [knowledgeBaseId], references: [id], onDelete: Cascade)
+
+  @@unique([documentId, subjectType, subjectId])
+  @@index([knowledgeBaseId, subjectType, subjectId])
+  @@map("document_access")
+}
+
+model EmbeddingJob {
+  id                 String             @id @default(uuid())
+  knowledgeBaseId    String
+  documentId         String
+  documentVersionId  String
+  workspaceId        String?
+  embeddingModel     String
+  vectorDimension    Int                @default(768)
+  indexingGeneration Int                @default(1)
+  status             EmbeddingJobStatus @default(PENDING)
+  totalChunks        Int                @default(0)
+  processedChunks    Int                @default(0)
+  attemptCount       Int                @default(0)
+  maxAttempts        Int                @default(5)
+  idempotencyKey     String             @unique
+  lockedBy           String?
+  lockedAt           DateTime?
+  nextRetryAt        DateTime?
+  lastError          String?
+  completedAt        DateTime?
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+
+  knowledgeBase      KnowledgeBase      @relation(fields: [knowledgeBaseId], references: [id], onDelete: Cascade)
+  documentVersion    DocumentVersion    @relation(fields: [documentVersionId], references: [id], onDelete: Cascade)
+
+  @@index([status, nextRetryAt])
+  @@index([documentVersionId])
+  @@index([knowledgeBaseId, status])
+  @@map("embedding_jobs")
+}
+
+model IndexOutbox {
+  id                 String          @id @default(uuid())
+  knowledgeBaseId    String
+  documentId         String?
+  documentVersionId  String?
+  workspaceId        String?
+  operation          OutboxOperation
+  collectionName     String
+  payload            Json?
+  status             OutboxStatus    @default(PENDING)
+  attempts           Int             @default(0)
+  maxAttempts        Int             @default(5)
+  idempotencyKey     String          @unique
+  lockedBy           String?
+  lockedAt           DateTime?
+  nextRunAt          DateTime        @default(now())
+  lastError          String?
+  processedAt        DateTime?
+  createdAt          DateTime        @default(now())
+  updatedAt          DateTime        @updatedAt
+
+  knowledgeBase      KnowledgeBase   @relation(fields: [knowledgeBaseId], references: [id], onDelete: Cascade)
+  documentVersion    DocumentVersion? @relation(fields: [documentVersionId], references: [id], onDelete: Cascade)
+
+  @@index([status, nextRunAt])
+  @@index([lockedAt])
+  @@index([knowledgeBaseId, status])
+  @@index([documentVersionId])
+  @@map("index_outbox")
 }
 
 model AgentKnowledgeBase {
@@ -647,6 +947,10 @@ model AgentKnowledgeBase {
   agentVersionId  String?
   knowledgeBaseId String
   retrievalConfig Json?
+  canRead         Boolean       @default(true)
+  canWrite        Boolean       @default(false)
+  priority        Int           @default(0)
+  grantedByUserId String?
   isEnabled       Boolean       @default(true)
   createdAt       DateTime      @default(now())
   updatedAt       DateTime      @updatedAt
@@ -1168,5 +1472,146 @@ model LegalRelationship {
   @@index([fromProvisionId])
   @@index([toProvisionId])
   @@map("legal_relationships")
+}
+
+// ==========================================
+// CENTRALIZED AI GUARDRAILS MODELS (PHASE 6)
+// ==========================================
+
+model GuardrailPolicy {
+  id                        String   @id @default(uuid())
+  workspaceId               String
+  agentId                   String?
+  version                   Int      @default(1)
+  isActive                  Boolean  @default(true)
+  enabled                   Boolean  @default(true)
+  mode                      String   @default("HYBRID") // LOCAL_ONLY | HYBRID
+  blockThreshold            String   @default("HIGH")
+  approvalThreshold         String   @default("MEDIUM")
+  failClosedOnProviderError Boolean  @default(false)
+  failClosedOnPrivilegedOps Boolean  @default(true)
+  enableAzurePromptShields  Boolean  @default(true)
+  enableSemanticClassifier  Boolean  @default(false)
+  providerTimeoutMs         Int      @default(3000)
+  blockedCategories         String[] @default(["DIRECT_INJECTION", "INDIRECT_INJECTION", "JAILBREAK", "PRIVILEGE_ESCALATION", "DATA_EXFILTRATION", "UNICODE_ENCODING_ATTACK", "MALICIOUS_EXTERNAL_CONTENT"])
+  approvalRequiredTools     String[] @default([])
+  createdByUserId           String?
+  createdAt                 DateTime @default(now())
+  updatedAt                 DateTime @updatedAt
+
+  @@unique([workspaceId, agentId, version])
+  @@index([workspaceId, isActive])
+  @@index([workspaceId, agentId, isActive])
+  @@map("guardrail_policies")
+}
+
+model SecurityProviderConfig {
+  id                String   @id @default(uuid())
+  workspaceId       String
+  providerKey       String   // e.g. "azure-prompt-shields", "semantic-classifier"
+  enabled           Boolean  @default(true)
+  endpoint          String?
+  encryptedApiKey   String?
+  apiKeyIv          String?
+  apiKeyAuthTag     String?
+  keyId             String?  @default("v1")
+  apiVersion        String?  @default("2024-09-01")
+  timeoutMs         Int      @default(3000)
+  cacheEnabled      Boolean  @default(true)
+  cacheTtlMs        Int      @default(300000)
+  updatedByUserId   String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@unique([workspaceId, providerKey])
+  @@index([workspaceId])
+  @@map("security_provider_configs")
+}
+
+model SecurityScan {
+  id                String             @id @default(uuid())
+  workspaceId       String
+  userId            String?
+  agentId           String?
+  runId             String?
+  documentId        String?
+  documentVersionId String?
+  scanType          String             @default("GUARDRAILS") // GUARDRAILS | MALWARE | COMBINED
+  stage             String
+  trustLevel        String
+  contentHash       String
+  riskLevel         String
+  riskScore         Float              @default(0)
+  action            String
+  categories        String[]           @default([])
+  providerResults   Json?
+  cached            Boolean            @default(false)
+  latencyMs         Int                @default(0)
+  createdAt         DateTime           @default(now())
+
+  events            SecurityEvent[]
+  document          KnowledgeDocument? @relation(fields: [documentId], references: [id], onDelete: SetNull)
+  documentVersion   DocumentVersion?   @relation(fields: [documentVersionId], references: [id], onDelete: SetNull)
+
+  @@index([workspaceId, createdAt])
+  @@index([workspaceId, stage, action])
+  @@index([contentHash])
+  @@index([documentId])
+  @@index([documentVersionId])
+  @@map("security_scans")
+}
+
+model SecurityEvent {
+  id          String        @id @default(uuid())
+  workspaceId String
+  userId      String?
+  agentId     String?
+  runId       String?
+  scanId      String?
+  stage       String
+  action      String
+  riskLevel   String
+  riskScore   Float         @default(0)
+  categories  String[]      @default([])
+  trustLevel  String
+  contentHash String
+  reason      String?
+  signals     Json?
+  createdAt   DateTime      @default(now())
+
+  scan        SecurityScan? @relation(fields: [scanId], references: [id], onDelete: SetNull)
+
+  @@index([workspaceId, createdAt])
+  @@index([workspaceId, riskLevel])
+  @@index([workspaceId, agentId])
+  @@map("security_events")
+}
+
+model ToolApproval {
+  id                  String    @id @default(uuid())
+  workspaceId         String
+  userId              String
+  agentId             String?
+  runId               String?
+  chatId              String?
+  toolName            String
+  operation           String    @default("EXECUTE")
+  connectionId        String?
+  parametersHash      String
+  encryptedParameters String?
+  parametersIv        String?
+  parametersAuthTag   String?
+  status              String    @default("PENDING") // PENDING | APPROVED | REJECTED | EXPIRED
+  reason              String?
+  reviewedByUserId    String?
+  reviewedAt          DateTime?
+  expiresAt           DateTime
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  @@index([workspaceId, status])
+  @@index([workspaceId, agentId])
+  @@index([expiresAt])
+  @@map("tool_approvals")
 }
 

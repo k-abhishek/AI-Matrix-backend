@@ -7,6 +7,7 @@ const createAgentSchema = z.object({
   name: z.string().min(1, 'Agent name is required').max(120),
   description: z.string().max(1000).optional(),
   visibility: z.enum(['PERSONAL', 'WORKSPACE']).optional(),
+  idScope: z.enum(['USER', 'WORKSPACE']).optional(),
   systemInstructions: z.string().min(1, 'System instructions are required'),
   provider: z.enum(['google', 'groq', 'openai', 'anthropic', 'ollama']).nullable().optional(),
   model: z.string().min(1).nullable().optional(),

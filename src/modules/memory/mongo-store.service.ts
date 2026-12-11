@@ -5,6 +5,8 @@ import {
   OperationResults,
 } from '@langchain/langgraph-checkpoint';
 import LongTermMemory from '../../models/LongTermMemory';
+import { ForbiddenError } from '../../lib/errors';
+import guardrailsOrchestrator from '../guardrails/guardrails.orchestrator';
 
 /**
  * MongoDB-backed LangGraph BaseStore adapter for optional cross-thread semantic memory.
@@ -61,9 +63,19 @@ export class MongoBaseStore extends BaseStore {
           }));
         results.push(items);
       } else if ('matchConditions' in op) {
-        // ListNamespacesOperation
-        const namespaces = await LongTermMemory.distinct('namespace');
-        results.push(namespaces);
+        // ListNamespacesOperation (scoped to workspace prefix to prevent cross-tenant enumeration)
+        const conditions = (op as any).matchConditions as Array<{ path?: string[] }> | undefined;
+        const prefixPath = conditions?.[0]?.path;
+        if (!prefixPath || prefixPath.length === 0) {
+          results.push([]);
+        } else {
+          const prefix = this.encodeNamespace(prefixPath);
+          const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const namespaces = await LongTermMemory.distinct('namespace', {
+            namespaceKey: { $regex: `^${escaped}` },
+          });
+          results.push(namespaces);
+        }
       } else {
         // GetOperation
         const nsKey = this.encodeNamespace((op as any).namespace);
@@ -103,14 +115,60 @@ export class MemoryService {
     key: string,
     value: Record<string, any>
   ) {
-    await this.store.put(this.buildNamespace(workspaceId, userId, agentId), key, value);
+    const serialized = JSON.stringify(value || {});
+    const scan = await guardrailsOrchestrator.evaluate({
+      documents: [serialized],
+      context: {
+        workspaceId,
+        userId,
+        agentId,
+        stage: 'MEMORY_WRITE',
+        trustLevel: 'MEMORY_STORED',
+      },
+    });
+
+    if (!scan.allowed) {
+      throw new ForbiddenError(
+        scan.reason || 'Memory write blocked: potential memory poisoning detected'
+      );
+    }
+
+    const enrichedValue = {
+      ...value,
+      __provenance: {
+        trustLevel: 'MEMORY_STORED',
+        contentHash: scan.contentHash,
+        scanStatus: 'VERIFIED_CLEAN',
+        storedAt: new Date().toISOString(),
+      },
+    };
+
+    await this.store.put(this.buildNamespace(workspaceId, userId, agentId), key, enrichedValue);
   }
 
   async listMemories(workspaceId: string, userId: string, agentId: string, query?: string) {
-    return this.store.search(this.buildNamespace(workspaceId, userId, agentId), {
+    const items = await this.store.search(this.buildNamespace(workspaceId, userId, agentId), {
       query,
       limit: 50,
     });
+
+    const safeItems = [];
+    for (const item of items) {
+      const scan = await guardrailsOrchestrator.evaluate({
+        documents: [JSON.stringify(item.value || {})],
+        context: {
+          workspaceId,
+          userId,
+          agentId,
+          stage: 'MEMORY_READ',
+          trustLevel: 'MEMORY_STORED',
+        },
+      });
+      if (scan.allowed) {
+        safeItems.push(item);
+      }
+    }
+    return safeItems;
   }
 
   async deleteMemory(workspaceId: string, userId: string, agentId: string, key: string) {
